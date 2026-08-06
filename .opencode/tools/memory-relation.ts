@@ -7,7 +7,7 @@ import {
   nowIso,
   HostProfile,
   RelationRow,
-} from "./_memory";
+} from "../lib/_memory";
 import { existsSync } from "fs";
 import path from "path";
 

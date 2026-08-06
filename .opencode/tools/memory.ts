@@ -12,16 +12,16 @@ import {
   staleHostFacts,
   conflictsHost,
   memoryPaths,
-} from "./_memory";
+} from "../lib/_memory";
 
 export default tool({
   description:
-    "TOON-based persistent memory for server diagnostics. Stores observations, consolidates host profiles, and generates compact host context views for the AI.",
+    "Admin router for TOON memory. Prefer specialized tools in normal flow: memory-read-context, memory-write, memory-stale, memory-conflicts, memory-compact, memory-relation, memory-log-change, memory-log-incident. Use this mainly for action=init.",
   args: {
     action: tool.schema
       .string()
       .describe(
-        "Action: 'init', 'read-host-context', 'write-observation', 'compact-host', 'render-host-context', 'stale', 'conflicts'",
+        "Action: 'init' (preferred), or legacy: 'read-host-context', 'write-observation', 'compact-host', 'render-host-context', 'stale', 'conflicts'",
       ),
     host: tool.schema
       .string()

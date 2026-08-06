@@ -1,6 +1,6 @@
 import { tool } from "@opencode-ai/plugin";
-import { getHostTextContext } from "./_memory";
-import { projectRoot } from "./_root";
+import { getHostTextContext } from "../lib/_memory";
+import { projectRoot } from "../lib/_root";
 import { existsSync } from "fs";
 import { readFile } from "fs/promises";
 import path from "path";

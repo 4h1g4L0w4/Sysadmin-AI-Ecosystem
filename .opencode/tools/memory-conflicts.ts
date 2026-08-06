@@ -1,5 +1,5 @@
 import { tool } from "@opencode-ai/plugin";
-import { conflictsHost } from "./_memory";
+import { conflictsHost } from "../lib/_memory";
 
 export default tool({
   description:

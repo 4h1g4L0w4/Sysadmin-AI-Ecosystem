@@ -1,5 +1,5 @@
 import { tool } from "@opencode-ai/plugin";
-import { sshExec, SshOptions, resolveSshKey } from "./_ssh";
+import { sshExec, SshOptions, resolveSshKey } from "../lib/_ssh";
 
 interface ProxyPaths {
   configDirs: string[];

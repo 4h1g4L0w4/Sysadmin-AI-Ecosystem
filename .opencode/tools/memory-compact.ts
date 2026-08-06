@@ -5,7 +5,7 @@ import {
   renderHostContext,
   getHostTextContext,
   memoryPaths,
-} from "./_memory";
+} from "../lib/_memory";
 import { existsSync } from "fs";
 
 export default tool({

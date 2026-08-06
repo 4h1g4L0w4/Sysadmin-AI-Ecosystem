@@ -1,5 +1,5 @@
 import { tool } from "@opencode-ai/plugin";
-import { staleHostFacts } from "./_memory";
+import { staleHostFacts } from "../lib/_memory";
 
 export default tool({
   description:

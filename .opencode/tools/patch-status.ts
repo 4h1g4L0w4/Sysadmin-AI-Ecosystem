@@ -1,11 +1,15 @@
 import { tool } from "@opencode-ai/plugin";
-import { sshExec, SshOptions, resolveSshKey } from "./_ssh";
+import { sshExec, SshOptions, resolveSshKey } from "../lib/_ssh";
 
 function extractSection(output: string, name: string): string[] {
-  const re = new RegExp(`==${name}==\n([\\s\\S]*?)(?=\\n==|$)`);
-  const m = output.match(re);
-  if (!m) return [];
-  return m[1].trim().split("\n").filter(Boolean);
+  const marker = `==${name}==`;
+  const start = output.indexOf(marker);
+  if (start === -1) return [];
+  let rest = output.slice(start + marker.length);
+  if (rest.startsWith("\n")) rest = rest.slice(1);
+  const nextHeader = rest.search(/(^|\n)==\w+==/);
+  const content = nextHeader === -1 ? rest : rest.slice(0, nextHeader);
+  return content.trim().split("\n").filter(Boolean);
 }
 
 function parseAptUpgradable(lines: string[]): { pkg: string; from: string; to: string; repo: string }[] {
@@ -144,8 +148,12 @@ export default tool({
     const upgradable = extractSection(output, "UPGRADABLE");
     const securityRaw = extractSection(output, "SECURITY");
     const simulate = extractSection(output, "SIMULATE");
-    const held = extractSection(output, "HELD");
-    const orphaned = extractSection(output, "ORPHANED");
+    const held = extractSection(output, "HELD").filter(
+      (l) => !l.startsWith("Listing"),
+    );
+    const orphaned = extractSection(output, "ORPHANED").filter(
+      (l) => !l.startsWith("Listing"),
+    );
     const rebootRaw = extractSection(output, "REBOOT");
     const reboot = rebootRaw.includes("YES");
 

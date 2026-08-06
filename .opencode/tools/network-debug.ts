@@ -1,5 +1,5 @@
 import { tool } from "@opencode-ai/plugin";
-import { sshExec, SshOptions, resolveSshKey, sanitizeParam } from "./_ssh";
+import { sshExec, SshOptions, resolveSshKey, sanitizeParam } from "../lib/_ssh";
 
 export default tool({
   description:

@@ -10,8 +10,9 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square">
-  <img src="https://img.shields.io/badge/Tools-19-7C3AED?style=flat-square">
+  <img src="https://img.shields.io/badge/Tools-21-7C3AED?style=flat-square">
   <img src="https://img.shields.io/badge/Skills-4-22C55E?style=flat-square">
+  <img src="https://img.shields.io/badge/Commands-4-0EA5E9?style=flat-square">
   <img src="https://img.shields.io/badge/Powered%20by-OpenCode-FF6B35?style=flat-square">
 </p>
 
@@ -38,7 +39,9 @@
   - [proxy-debug](#-proxy-debug)
   - [memory](#-memory)
   - [memory-relation](#-memory-relation)
+  - [Memoria (API canónica)](#-memoria-api-canónica)
   - [opencode-sync](#-opencode-sync)
+  - [self-check](#-self-check)
 - [Memoria Persistente (TOON)](#-memoria-persistente-toon)
 - [Migración desde Markdown](#-migración-desde-markdown)
 - [Flujo de Trabajo](#-flujo-de-trabajo)
@@ -63,7 +66,7 @@
 - 📦 Estado de parches y actualizaciones — paquetes pendientes, seguridad, compatibilidad
 - 🌐 Diagnóstico de reverse proxies — nginx/apache/caddy/traefik/haproxy, config, logs de error, 5xx/4xx
 - 🧠 **Memoria persistente TOON** con auto-roles, relaciones entre entidades, detección de conflictos, compactación inteligente y evidencia truncada
-- ⚡ **Comportamiento autónomo del agente**: auto-sync de tools al iniciar chat, batch write, self-check automático, detección de contradicciones, refresco de facts vencidos, fallback SSH por password y resumen estructurado post-diagnóstico
+- ⚡ **Comportamiento autónomo del agente**: batch write de memoria, detección de contradicciones, refresco de facts vencidos, log de changes/incidents, permissions OpenCode y resumen estructurado post-diagnóstico. Self-check y opencode-sync solo bajo demanda (no en cada chat)
 
 Todo **read-only** y **sin sudo** — seguro para entornos de producción. Ninguna tool modifica estado del servidor sin confirmación explícita del usuario. Las acciones correctivas se registran como cambios TOON (`memoria/events/changes/`).
 
@@ -108,11 +111,7 @@ powershell -ExecutionPolicy RemoteSigned -Command "iwr -useb https://raw.githubu
   ```bash
   eval $(ssh-agent) && ssh-add ~/.ssh/id_ed25519
   ```
-- **Opcional**: `sshpass` para autenticación por password:
-  ```bash
-  sudo apt install sshpass   # Debian/Ubuntu
-  brew install sshpass       # macOS
-  ```
+- Autenticación SSH: **solo clave** (`BatchMode=yes`). No hay fallback por password.
 
 ---
 
@@ -134,48 +133,27 @@ sysadmin-ai-ecosystem/
 │   ├── events/observations/       ← Observaciones históricas
 │   ├── events/incidents/          ← Incidentes
 │   ├── events/changes/            ← Cambios aplicados
-│   ├── events/relations/          ← Relaciones entre entidades
+│   ├── events/audit/ssh.log       ← Audit log SSH
 │   ├── views/host-context/        ← Vista compacta para IA
 │   ├── schemas/                   ← Contratos TOON
 │   ├── hosts/                     ← [legacy] Markdown
 │   └── incidentes/                ← [legacy] Markdown
-    └── .opencode/
-    ├── package.json               ← Dependencias npm
-    ├── node_modules/              ← @toon-format/toon
-    ├── ts-tools/                  ← Tools custom (TypeScript)
-    │   ├── _ssh.ts                ← Helper SSH compartido
-    │   ├── _env.ts                ← Helper variables de entorno
-    │   ├── _memory.ts             ← Helper memoria TOON
-    │   ├── _root.ts               ← Helper findRepoRoot
-    │   ├── self-check.ts          ← Auto-verificación de instalación
-    │   ├── memory.ts              ← Tool memoria (router principal)
-    │   ├── memory-read-context.ts ← Leer contexto TOON de host
-    │   ├── memory-write.ts        ← Escribir observaciones
-    │   ├── memory-compact.ts      ← Compactar entidad
-    │   ├── memory-stale.ts        ← Listar facts vencidos
-    │   ├── memory-conflicts.ts    ← Detectar contradicciones
-    │   ├── memory-relation.ts     ← Gestionar relaciones entre entidades
-    │   ├── opencode-sync.ts       ← Sincronizar tools con opencode.json
-    │   ├── debug.ts
-    │   ├── recon.ts
-    │   ├── docker-debug.ts
-    │   ├── k8s-debug.ts
-    │   ├── network-debug.ts
-    │   ├── ssl-check.ts
-    │   ├── digifort.ts            ← HTTP directo (sin SSH)
-    │   ├── security-audit.ts      ← Lynis security audit
-    │   ├── patch-status.ts        ← Package updates status
-    │   └── proxy-debug.ts         ← Reverse proxy debug
+└── .opencode/
+    ├── package.json
+    ├── commands/                  ← /diagnose /recon /audit /memory
+    ├── tools/                     ← Custom tools (auto-discovery OpenCode)
+    │   ├── debug, recon, docker-debug, k8s-debug, …
+    │   ├── memory-*, self-check, opencode-sync
+    ├── lib/                       ← Helpers (_ssh, _memory, _env, _root)
     └── skills/
         ├── host-memory/
-        │   └── SKILL.md           ← Skill de gestión de memoria
         ├── security-audit/
-        │   └── SKILL.md
         ├── patch-status/
-        │   └── SKILL.md
         └── proxy-debug/
-            └── SKILL.md
 ```
+
+> Tools viven en `.opencode/tools/` (no en `plugin[]`). Helpers en `.opencode/lib/`.
+> Relaciones entre hosts viven en el **host profile** (`relations[]`).
 
 ### ⚙️ Cómo funciona
 
@@ -186,13 +164,16 @@ Usuario → "chequeá el servidor 192.168.1.50 que está lento"
     [AGENTS.md] → deduce: usa debug
          │
          ▼
-    [memory read-host-context host=192.168.1.50] → contexto TOON
+    [memory-read-context host=192.168.1.50] → contexto TOON
          │
          ▼
-    [debug.ts] → SSH a 192.168.1.50, comandos read-only
+    [debug] → SSH read-only
          │
          ▼
-    [memory write-observation] → guarda hallazgos en TOON
+    [memory-write] → batch observations → TOON
+         │
+         ▼
+    [memory-conflicts] → resumen
 ```
 
 ---
@@ -351,52 +332,36 @@ Diagnóstico de reverse proxies. Detecta automáticamente nginx, apache, caddy, 
 **Salida (logs):** Error log + resumen access log.
 **Salida (full):** Todo sin resumir.
 
-### 🧠 memory
+### 🧠 Memoria (API canónica)
 
-Gestión de memoria persistente en formato TOON. Lee/escribe observaciones, consolida entidades y genera vistas compactas para la IA.
+Usá las tools **especializadas** en el flujo normal:
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `action` | `string` | `init`, `read-host-context`, `write-observation`, `compact-host`, `render-host-context`, `stale`, `conflicts` |
-| `host` | `string?` | Hostname o IP (requerido para la mayoría de acciones) |
-| `observations` | `string?` | JSON array de observaciones (requerido para `write-observation`) |
+| Tool | Uso |
+|------|-----|
+| `memory-read-context` | Leer vista TOON del host |
+| `memory-write` | Batch write de observations (JSON) |
+| `memory-stale` | Facts vencidos |
+| `memory-conflicts` | Contradicciones en el perfil |
+| `memory-compact` | Compactar entity desde observations |
+| `memory-relation` | add/list relaciones host↔host |
+| `memory-log-change` | Registrar cambio aplicado (`sysadmin.change.v1`) |
+| `memory-log-incident` | Registrar incidente (`sysadmin.incident.v1`) |
+| `memory` | Router admin — preferí `action=init` |
 
-**Acciones:**
-- **init** — crea carpetas `entities/`, `events/`, `views/`, `schemas/`
-- **read-host-context** — devuelve el contexto TOON del host (vista compacta para IA)
-- **write-observation** — guarda observaciones, consolida entidad, regenera vista
-- **compact-host** — reconstruye entidad desde observaciones de la semana actual
-- **render-host-context** — regenera la vista de contexto
-- **stale** — lista facts vencidos de un host
-- **conflicts** — lista contradicciones detectadas (servicio activo pero puerto cerrado, etc.)
-
-### 🔗 memory-relation
-
-Gestiona relaciones dirigidas entre entidades (host → host). Las relaciones se persisten en el perfil TOON de cada host y se muestran automáticamente en la vista de contexto.
-
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `action` | `string` | `add` (crear relación) o `list` (listar relaciones de un host) |
-| `from` | `string?` | Host origen (ej: `192.168.1.50`) — requerido para `add` |
-| `relation` | `string?` | Tipo: `proxiesa`, `depende-de`, `conecta-a`, `balancea-a`, `es-clon-de` |
-| `to` | `string?` | Host destino — requerido para `add` |
-| `host` | `string?` | Host a consultar — requerido para `list` |
-
-**Acciones:**
-- **add** — crea relación dirigida: `from —relación→ to`
-- **list** — lista todas las relaciones de un host (entrantes y salientes)
+Relaciones (`proxiesa`, `depende-de`, `conecta-a`, `balancea-a`, `es-clon-de`) se guardan en el host profile.
 
 ### 🔄 opencode-sync
 
-Sincroniza `opencode.json` con las tools y skills reales en disco. Se ejecuta automáticamente al iniciar cada chat (via AGENTS.md) para asegurar que el agente siempre use la última versión de las herramientas después de un `git pull`.
+Verifica el layout `.opencode/tools/` + `.opencode/lib/` tras un `git pull`. Las tools se auto-descubren — **no** hay que registrarlas en `plugin[]`.
 
 | Parámetro | Tipo | Default | Descripción |
 |-----------|------|---------|-------------|
-| `pull` | `boolean?` | `true` | Ejecutar `git pull --ff-only` antes de sincronizar |
-| `apply` | `boolean?` | `false` | Aplicar cambios en `opencode.json` (si es `false`, solo muestra diff) |
-| `branch` | `string?` | `main` | Rama para git pull |
+| `pull` | `boolean?` | `false` | `git pull --ff-only` antes de escanear |
+| `branch` | `string?` | `main` | Rama para pull |
 
-**Salida:** Resumen de cambios detectados (tools agregadas/quitadas, skills validadas) o confirmación de que ya está sincronizado.
+### ✅ self-check
+
+Verifica instalación: plugins vs disco, skills, schemas TOON, SSH keys, dependencias npm. Bajo demanda (errores de ecosistema o pedido del usuario).
 
 ---
 
@@ -431,13 +396,13 @@ memoria/
 Tool (debug/recon/etc.)
     │
     ▼
-memory write-observation → events/observations/   (historial raw)
+memory-write → events/observations/   (historial raw)
     │
     ▼
-                        → entities/hosts/<host>.toon  (consolidación por merge)
+                 → entities/hosts/<host>.toon  (consolidación por merge)
     │
     ▼
-                        → views/host-context/<host>.toon  (vista IA)
+                 → views/host-context/<host>.toon  (vista IA)
 ```
 
 ### Ejemplo: Host entity (TOON)
@@ -482,7 +447,7 @@ current_services[2]{name,status,port,last_seen}:
 open_risks[1]{id,severity,summary,last_seen}:
   disk_root_high,warning,"root filesystem above 80%",2026-06-12T14:22:00-03:00
 
-recommended_next_tools[2]: disk-debug,service-debug
+recommended_next_tools[2]: debug,recon
 ```
 
 ### Legacy Markdown
@@ -508,18 +473,20 @@ Los archivos `memoria/hosts/*.md` e `memoria/incidentes/*.md` **NO se borran**. 
 ```mermaid
 graph TD
     A[Usuario pide ayuda] --> B{Host conocido?}
-    B -->|No| C[recon → mapear servidor]
-    B -->|Sí| D[memory read-host-context]
-    C --> E{Aplicar tool según problema}
+    B -->|No| C[recon]
+    B -->|Sí| D[memory-read-context]
+    C --> E[Tool/s según síntomas]
     D --> E
-    E --> F[debug / docker-debug / k8s-debug / network-debug / ssl-check / digifort / security-audit / patch-status / proxy-debug]
-    F --> G[memory write-observation]
-    F --> H{Problema resuelto?}
-    H -->|Sí| I[Registrar incidente TOON]
-    H -->|No| J[Documentar hallazgos en observaciones]
-    I --> K[Fin]
-    J --> K
+    E --> G[memory-write batch]
+    G --> H[memory-conflicts]
+    H --> I{Cambio autorizado?}
+    I -->|Sí| J[memory-log-change]
+    I -->|No| K[Resumen]
+    J --> L[memory-log-incident si aplica]
+    L --> K
 ```
+
+Commands TUI: `/diagnose <host>`, `/recon <host>`, `/audit <host>`, `/memory <host>`.
 
 ## 💡 Ejemplos de Uso
 
@@ -539,14 +506,13 @@ graph TD
 | *"mostrame solo los security updates del server app1"* | `patch-status(host: "app1", mode: "security")` |
 | *"el proxy no responde, da 502"* | `proxy-debug(host: "proxy1")` → syntax check + errores + 5xx |
 | *"revisá la config de apache en web1"* | `proxy-debug(host: "web1", mode: "config", proxy: "apache")` |
-| *"guardá el estado actual del server 10.0.0.5"* | `memory action=write-observation host=10.0.0.5 observations=<JSON>` |
-| *"qué sabe la memoria sobre db1"* | `memory action=read-host-context host=db1` |
+| *"guardá el estado actual del server 10.0.0.5"* | `memory-write host=10.0.0.5 observations=<JSON>` |
+| *"qué sabe la memoria sobre db1"* | `memory-read-context host=db1` |
 | *"inicializá la memoria"* | `memory action=init` |
-| *"vinculá el host db1 con el servicio postgresql"* | `memory-relation action=add from=db1 relation=depende-de to=postgresql` |
-| *"mostrame las relaciones del host web1"* | `memory-relation action=list host=web1` |
-| *"verificá que la instalación esté correcta"* | `self-check(host: "localhost")` → checkea SSH, herramientas, dependencias |
-| *"sincronizá las tools después del pull"* | `opencode-sync apply=true` → actualiza `opencode.json` con tools nuevas/quitadas |
-| *"mostrame qué tools se agregaron o sacaron"* | `opencode-sync` (sin `apply`) → muestra diff sin modificar |
+| *"registrá que reinicié nginx en web1"* | `memory-log-change host=web1 summary=...` |
+| *"vinculá web1 como proxy de api1"* | `memory-relation action=add from=web1 relation=proxiesa to=api1` |
+| *"verificá la instalación"* | `self-check` |
+| *"sincronizá / verificá tools después del pull"* | `opencode-sync` o `self-check` |
 
 ---
 
@@ -557,7 +523,7 @@ La memoria canónica del proyecto migró de Markdown (`memoria/hosts/*.md`) a **
 **Qué cambió:**
 - Memoria canónica → TOON (formato compacto para LLMs)
 - La IA lee `views/host-context/*.toon` en lugar de `hosts/*.md`
-- Las observaciones se guardan con `memory write-observation`
+- Las observaciones se guardan con `memory-write`
 - El historial queda en `events/observations/` (append-only)
 
 **Qué NO cambió:**
@@ -603,12 +569,16 @@ opencode
 - [x] **Evidencia truncada** — límite de 5KB con redacción de secretos
 - [x] **Semana ISO corregida** — agrupación correcta por semana ISO 8601
 - [x] **Instaladores** — install.sh (Linux/macOS) + install.ps1 (Windows)
-- [x] **AGENTS.md mejorado** — batch write, self-check, conflictos, stale, SSH fallback, resumen estructurado
+- [x] **AGENTS.md slim + bootstrap lazy** — sin sync/self-check en cada chat
+- [x] **memory-log-change / memory-log-incident** — schemas v1 tipados
+- [x] **Commands** — `/diagnose` `/recon` `/audit` `/memory`
+- [x] **Permissions OpenCode** — protect .env/ssh-keys, bash ask, memoria allow
 - [ ] **`db-query`** — consultas SQL read-only a PostgreSQL/MySQL
 - [ ] **`ansible-run`** — ejecución de playbooks Ansible para remediación
 - [ ] **`prometheus-mcp`** — integración con Prometheus para métricas
 - [ ] **Soporte multi-key** — selección automática de la clave correcta por host
-- [ ] **Templates de incidentes** — formato predefinido para post-mortems
+- [x] **Migrar a `.opencode/tools/` + `lib/`** — auto-discovery nativo (fix plugin[] rotos)
+- [ ] **observations_suggested** en tools de diagnóstico
 
 ---
 

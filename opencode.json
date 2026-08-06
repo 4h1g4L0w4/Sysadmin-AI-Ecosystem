@@ -1,27 +1,33 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    "./.opencode/ts-tools/debug.ts",
-    "./.opencode/ts-tools/recon.ts",
-    "./.opencode/ts-tools/docker-debug.ts",
-    "./.opencode/ts-tools/k8s-debug.ts",
-    "./.opencode/ts-tools/network-debug.ts",
-    "./.opencode/ts-tools/ssl-check.ts",
-    "./.opencode/ts-tools/digifort.ts",
-    "./.opencode/ts-tools/security-audit.ts",
-    "./.opencode/ts-tools/patch-status.ts",
-    "./.opencode/ts-tools/proxy-debug.ts",
-    "./.opencode/ts-tools/memory.ts",
-    "./.opencode/ts-tools/memory-read-context.ts",
-    "./.opencode/ts-tools/memory-write.ts",
-    "./.opencode/ts-tools/memory-compact.ts",
-    "./.opencode/ts-tools/memory-stale.ts",
-    "./.opencode/ts-tools/memory-conflicts.ts",
-    "./.opencode/ts-tools/memory-relation.ts",
-    "./.opencode/ts-tools/opencode-sync.ts",
-    "./.opencode/ts-tools/self-check.ts"
-  ],
   "skills": {
     "paths": ["./.opencode/skills"]
+  },
+  "permission": {
+    "read": {
+      "*": "allow",
+      "*.env": "deny",
+      "*.env.*": "deny",
+      "*.env.example": "allow",
+      "ssh-keys/**": "deny",
+      "**/ssh-keys/**": "deny"
+    },
+    "edit": {
+      "*": "ask",
+      "memoria/**": "allow",
+      "**/memoria/**": "allow",
+      "opencode.json": "ask",
+      ".opencode/**": "ask"
+    },
+    "bash": {
+      "*": "ask",
+      "ssh *": "allow",
+      "git status*": "allow",
+      "git log*": "allow",
+      "git diff*": "allow",
+      "git pull*": "ask",
+      "rm *": "deny",
+      "sudo *": "deny"
+    }
   }
 }

@@ -4,7 +4,7 @@ import {
   upsertHostProfile,
   renderHostContext,
   validateObservations,
-} from "./_memory";
+} from "../lib/_memory";
 
 export default tool({
   description:

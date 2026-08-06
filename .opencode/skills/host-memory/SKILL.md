@@ -1,59 +1,87 @@
 ---
 name: host-memory
-description: Gestión de memoria persistente por host. Antes de conectar a un servidor, leé su archivo de memoria. Después de cada interacción, actualizalo con nuevos hallazgos, servicios detectados, problemas y soluciones.
+description: Memoria TOON por host. Cargar antes de diagnosticar un servidor conocido. Cubre lectura de contexto, batch write de observations, TTL, conflictos, changes e incidents.
 ---
 
-# Memoria de servidores
+# Memoria de servidores (TOON)
 
-> **IMPORTANTE**: todas las rutas con `./` son relativas a la **raíz del proyecto**, no a este archivo.
-> La memoria canónica ahora es **TOON**. Los archivos Markdown legacy en `./memoria/hosts/` e `./memoria/incidentes/` NO se borran — solo se leen como fallback.
+> Rutas `./` relativas a la **raíz del proyecto**.
+> Canónico = TOON. Legacy MD en `./memoria/hosts/` e `./memoria/incidentes/` solo fallback (no borrar).
 
-## Estructura de archivos (TOON — canónica)
+## Layout
 
 ```
 memoria/
-├── entities/hosts/<host>.toon      ← estado consolidado del host
-├── events/observations/<week>.toon ← observaciones históricas
-├── events/incidents/<id>.toon      ← incidentes
-└── views/host-context/<host>.toon  ← vista compacta para IA (leer primero)
+├── entities/hosts/<host>.toon
+├── entities/services|clusters/
+├── events/observations/<week>.toon
+├── events/incidents/<id>.toon
+├── events/changes/<id>.toon
+├── events/audit/ssh.log
+├── views/host-context/<host>.toon   ← leer primero
+└── schemas/*.toon
 ```
 
-Legacy Markdown (no tocar, solo fallback):
-```
-./memoria/hosts/<host>.md
-./memoria/incidentes/YYYY-MM-DD-desc.md
-```
+Relaciones entre hosts viven en el **host profile** (`relations[]`), no en un directorio aparte.
 
-## Flujo obligatorio
+## Flujo
 
-### 1. ANTES de ejecutar debug/recon/k8s-debug/docker-debug/network-debug/ssl-check/digifort/security-audit/patch-status/proxy-debug
+### ANTES de diagnosticar (host conocido)
 
-Ejecutá `memory-read-context host=<host>`. Si no existe, caé a `./memoria/hosts/<host>.md` (legacy).
+1. `memory-read-context host=<host>`
+2. Si vacío → fallback `./memoria/hosts/<host>.md`
+3. Si hay stale → `memory-stale host=<host>` y refrescá solo facts relevantes al pedido
 
-### 2. DESPUÉS de obtener datos
+### DESPUÉS (batch — una sola escritura por host)
 
-Guardá observaciones con `memory-write`. Cada observación debe incluir:
-- `id` — único
-- `entity` — ej: `host:192.168.1.50`
-- `key` — ej: `service.nginx`, `os.name`, `disk.usage_percent`
-- `value` — string, number, o boolean
-- `source` — la tool que generó el dato (debug, recon, etc.)
-- `observed_at` — ISO 8601
-- `confidence` — 0-1
-- `ttl_days` — días hasta que expire
-- `evidence` — opcional, se redacta automáticamente
+Acumulá hallazgos de **todas** las tools del turno y llamá **una vez**:
 
-Esto actualiza automáticamente:
-- `events/observations/` (historial append-only)
-- `entities/hosts/<host>.toon` (estado consolidado)
-- `views/host-context/<host>.toon` (vista para IA)
+`memory-write host=<host> observations=<JSON array>`
 
-### 3. Si resolviste un problema o aplicaste un cambio
+Cada observation:
 
-Seguí los pasos 10 y 11 de `AGENTS.md`: registrá el cambio en `events/changes/<id>.toon` (schema `sysadmin.change.v1`) y/o el incidente en `events/incidents/<id>.toon` (schema `sysadmin.incident.v1`). No uses `memory-write` con key `incident.*` para esto — son mecanismos separados.
+| Campo | Ejemplo |
+|---|---|
+| id | único, ej `obs-web1-disk-20260806` |
+| entity | `host:web1` (se completa si falta) |
+| key | `service.nginx`, `os.name`, `disk.usage_percent` |
+| value | string \| number \| boolean |
+| source | tool que lo generó (`debug`, `recon`, …) |
+| observed_at | ISO 8601 |
+| confidence | 0–1 |
+| ttl_days | ver tabla TTL |
+| evidence | opcional (se redacta y trunca) |
+
+Efectos: append en `events/observations/`, merge en entity, regenerate view.
+
+Luego: `memory-conflicts host=<host>`. Si redundante con el perfil → `memory-compact host=<host>`.
+
+### Changes e incidents (tools dedicadas)
+
+- Cambio aplicado (con OK del usuario) → `memory-log-change host=… summary=… action=applied|rolledback|in-progress`
+- Incidente → `memory-log-incident host=… summary=… severity=… status=open|resolved|mitigated`
+
+No uses `memory-write` con keys `incident.*` / `change.*` para esto.
+
+## TTL de referencia
+
+| Tipo | TTL | Ejemplos |
+|---|---|---|
+| Hardware fijo | 90+ d | CPU cores, RAM total |
+| Config estable | 14–30 d | OS version, paquetes, proxy config |
+| Estado servicios | 1–3 d | active/inactive, puertos |
+| Métricas de uso | 0.25–1 d | disk %, mem %, load |
+| Seguridad | 7 d | Lynis, CVEs |
+| Relaciones | sin TTL | proxiesa, depende-de, … |
+
+## Relaciones
+
+`memory-relation action=add|list`  
+Tipos: `proxiesa`, `depende-de`, `conecta-a`, `balancea-a`, `es-clon-de`
 
 ## Reglas
-- NO borrés memoria legacy Markdown.
-- Hostnames preferidos para entidades; si no hay hostname conocido, IPs son aceptables. **Nunca passwords, tokens ni secretos.** La redacción automática ayuda pero no es infalible.
-- Si `memory-*` falla, seguí usando las tools de diagnóstico normalmente y actualizá el Markdown legacy como antes.
-- No confiar en facts vencidos sin refrescarlos — corré `memory-stale host=<host>` primero.
+
+- Nunca passwords, tokens ni secretos en observations/evidence
+- Si `memory-*` falla, seguí diagnosticando; no bloquees el flujo
+- No confiar en facts vencidos sin refrescar
+- API canónica = tools especializadas (`memory-read-context`, `memory-write`, …). Router `memory` solo para `init`

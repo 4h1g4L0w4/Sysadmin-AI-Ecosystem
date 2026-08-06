@@ -1,8 +1,8 @@
 import { tool } from "@opencode-ai/plugin";
 import path from "path";
 import fs from "fs";
-import { loadEnv } from "./_env";
-import { sanitizeParam } from "./_ssh";
+import { loadEnv } from "../lib/_env";
+import { sanitizeParam } from "../lib/_ssh";
 
 function fmtTime(sec: number): string {
   if (sec < 60) return `${sec}s`;
