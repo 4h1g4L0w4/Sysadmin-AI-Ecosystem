@@ -1,87 +1,56 @@
 ---
 name: host-memory
-description: Memoria TOON por host. Cargar antes de diagnosticar un servidor conocido. Cubre lectura de contexto, batch write de observations, TTL, conflictos, changes e incidents.
+description: Cómo leer y escribir la memoria de servidores (perfiles, observaciones, riesgos, relaciones, cambios e incidentes). Cargala antes de guardar hallazgos de un diagnóstico, al registrar un cambio o incidente, o si una tool memory-* devuelve un error.
 ---
 
-# Memoria de servidores (TOON)
+# Memoria de servidores
 
-> Rutas `./` relativas a la **raíz del proyecto**.
-> Canónico = TOON. Legacy MD en `./memoria/hosts/` e `./memoria/incidentes/` solo fallback (no borrar).
+Está en `memoria/`, en formato TOON. **Escribila solo con las tools `memory-*`**: a mano es fácil dejar un archivo que después no se puede leer.
 
-## Layout
+## Antes de diagnosticar
 
-```
-memoria/
-├── entities/hosts/<host>.toon
-├── entities/services|clusters/
-├── events/observations/<week>.toon
-├── events/incidents/<id>.toon
-├── events/changes/<id>.toon
-├── events/audit/ssh.log
-├── views/host-context/<host>.toon   ← leer primero
-└── schemas/*.toon
-```
+`memory-read-context host=<host>` acepta el nombre, el hostname o la IP. Trae estado, servicios, puertos, facts, riesgos abiertos, relaciones y qué está vencido. Si no hay perfil, buscá `memoria/hosts/<host>.md` (formato viejo, solo lectura).
 
-Relaciones entre hosts viven en el **host profile** (`relations[]`), no en un directorio aparte.
+No des por vigente un fact vencido: refrescalo si importa para el pedido.
 
-## Flujo
+## Después de diagnosticar
 
-### ANTES de diagnosticar (host conocido)
+Un solo `memory-write` por servidor, con todo lo del turno. Ya informa los conflictos: no hace falta llamar a `memory-conflicts`.
 
-1. `memory-read-context host=<host>`
-2. Si vacío → fallback `./memoria/hosts/<host>.md`
-3. Si hay stale → `memory-stale host=<host>` y refrescá solo facts relevantes al pedido
+Obligatorios: `key`, `value`, `source` (la tool que lo obtuvo). El resto se completa solo; pasá `ttl_days` únicamente si el valor por defecto no sirve.
 
-### DESPUÉS (batch — una sola escritura por host)
-
-Acumulá hallazgos de **todas** las tools del turno y llamá **una vez**:
-
-`memory-write host=<host> observations=<JSON array>`
-
-Cada observation:
-
-| Campo | Ejemplo |
-|---|---|
-| id | único, ej `obs-web1-disk-20260806` |
-| entity | `host:web1` (se completa si falta) |
-| key | `service.nginx`, `os.name`, `disk.usage_percent` |
-| value | string \| number \| boolean |
-| source | tool que lo generó (`debug`, `recon`, …) |
-| observed_at | ISO 8601 |
-| confidence | 0–1 |
-| ttl_days | ver tabla TTL |
-| evidence | opcional (se redacta y trunca) |
-
-Efectos: append en `events/observations/`, merge en entity, regenerate view.
-
-Luego: `memory-conflicts host=<host>`. Si redundante con el perfil → `memory-compact host=<host>`.
-
-### Changes e incidents (tools dedicadas)
-
-- Cambio aplicado (con OK del usuario) → `memory-log-change host=… summary=… action=applied|rolledback|in-progress`
-- Incidente → `memory-log-incident host=… summary=… severity=… status=open|resolved|mitigated`
-
-No uses `memory-write` con keys `incident.*` / `change.*` para esto.
-
-## TTL de referencia
-
-| Tipo | TTL | Ejemplos |
+| Key | Va a | Ejemplo de value |
 |---|---|---|
-| Hardware fijo | 90+ d | CPU cores, RAM total |
-| Config estable | 14–30 d | OS version, paquetes, proxy config |
-| Estado servicios | 1–3 d | active/inactive, puertos |
-| Métricas de uso | 0.25–1 d | disk %, mem %, load |
-| Seguridad | 7 d | Lynis, CVEs |
-| Relaciones | sin TTL | proxiesa, depende-de, … |
+| `service.<nombre>` | servicios | `active`, `failed` (con `port` opcional) |
+| `port.tcp.<n>` / `port.udp.<n>` | puertos | `LISTEN`, `closed` |
+| `risk.<id>` | riesgos | descripción, con `severity` y `status` |
+| cualquier otra | facts | `os.name`, `disk.root.used_percent` |
 
-## Relaciones
+Usá siempre la misma key para el mismo dato: así se actualiza en vez de duplicarse.
 
-`memory-relation action=add|list`  
-Tipos: `proxiesa`, `depende-de`, `conecta-a`, `balancea-a`, `es-clon-de`
+**Riesgos:** `severity` es `critical`, `warning` o `info`; `status` es `open`, `mitigated` o `resolved`. Para cerrar uno, escribí la misma key con `status: resolved`.
+
+## TTL por defecto
+
+| Dato | Días |
+|---|---|
+| Uso de disco, memoria, carga | 1 |
+| Hardware | 90 |
+| SO, SSH, versiones | 30 |
+| Lo demás | 7 |
+
+## Cambios, incidentes y relaciones
+
+- Cambio aplicado con autorización: `memory-log-change`.
+- Incidente, resuelto o no: `memory-log-incident`.
+- Relaciones: `memory-relation action=add from=web1 relation=proxea-a to=api1`. Al menos uno de los dos hosts debe tener perfil.
+
+## Si algo falla
+
+- **"no es TOON válido"**: la tool no tocó el archivo. Corré `memory action=migrate` (simula), mostrale el resultado al usuario y usá `apply=true` solo si lo aprueba.
+- Un error de memoria no frena el diagnóstico: seguí y avisalo en el resumen.
 
 ## Reglas
 
-- Nunca passwords, tokens ni secretos en observations/evidence
-- Si `memory-*` falla, seguí diagnosticando; no bloquees el flujo
-- No confiar en facts vencidos sin refrescar
-- API canónica = tools especializadas (`memory-read-context`, `memory-write`, …). Router `memory` solo para `init`
+- Nunca passwords, tokens ni claves. Las tools enmascaran los formatos conocidos, pero no son infalibles.
+- `memory-compact` con `prune=true` borra facts viejos: solo a pedido del usuario.

@@ -6,8 +6,10 @@ description: compact host summary for AI consumption, generated from host profil
 
 required_fields[5]: schema,entity,generated_at,summary,current_services
 
-tables[4]{name,fields,purpose}:
+tables[6]{name,fields,purpose}:
   current_services,"name,status,port,last_seen","active services"
   current_ports,"proto,port,state,process,last_seen","active listeners"
-  open_risks,"id,severity,summary,last_seen","risks needing attention"
+  known_facts,"key,value","facts that are still current"
+  open_risks,"id,severity,status,summary,last_seen","risks needing attention"
+  relations,"from,relation,to","entity graph edges"
   stale_facts,"key,value,observed_at,ttl_days,expired_since","facts beyond their ttl"

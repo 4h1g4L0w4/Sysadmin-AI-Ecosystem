@@ -1,60 +1,33 @@
 ---
 name: patch-status
-description: Estado de parches y actualizaciones. Corré patch-status ante sospecha de servidor desactualizado, antes de un upgrade mayor, o para evaluar compatibilidad.
+description: Cómo interpretar actualizaciones pendientes y evaluar el riesgo de un upgrade. Cargala cuando pregunten por updates, parches, paquetes atrasados, dist-upgrade o si es seguro actualizar un servidor.
 ---
 
-# Patch Status
+# Parches y riesgo de upgrade
 
-> **IMPORTANTE**: todas las rutas con `./` son relativas a la raíz del proyecto.
+Tool: `patch-status`. Modos: `summary` (default), `security`, `full`.
 
-## Cuándo ejecutar
+## Antes de concluir
 
-Usá `patch-status` automáticamente cuando el usuario:
-- Pregunte por actualizaciones pendientes ("qué updates hay", "está atrasado", "parches", "paquetes")
-- Mencione upgrade/dist-upgrade y quiera saber el impacto
-- Pida "compatibilidad" o "riesgo de upgrade"
-- Quiera saber si hay security patches sin aplicar
+- **Antigüedad del índice.** La tool usa el índice que ya tiene el servidor, no lo actualiza. Con más de 7 días, los conteos pueden quedar cortos: decilo.
+- **"los conteos pueden no ser reales"** significa que el gestor falló. No informes 0 updates.
+- **Reinicio "no se pudo determinar"** no es lo mismo que "no".
+- En CentOS 7 y otras versiones sin soporte, 0 updates de seguridad no significa que esté al día.
 
-## Modos de operación
-
-### `mode: "summary"` (default)
-Devuelve resumen compacto:
-- OS + package manager
-- Total updates (security vs regular)
-- Reboot required
-- Paquetes que se eliminarían (riesgo ALTO)
-- Held/pinned packages (riesgo MEDIO)
-- Orphaned packages
-- Top 10 security updates
-
-### `mode: "full"`
-Listado completo de todos los paquetes upgradables, líneas de simulación de dist-upgrade, held, orphaned.
-
-### `mode: "security"`
-Solo paquetes con actualización de seguridad.
-
-## Interpretación de riesgos
+## Riesgo
 
 | Señal | Riesgo |
-|-------|--------|
-| Paquetes eliminados en dist-upgrade | ALTO — conflictos de dependencia |
-| Held/pinned packages | MEDIO — quedarán atrás, posible break |
-| Orphaned packages | BAJO/MEDIO — sin maintainer |
-| Reboot required | Informativo — kernel/libc update |
-| 100+ updates pendientes | MEDIO — servidor muy atrasado |
-| Updates de seguridad sin aplicar | ALTO — vulnerabilidades expuestas |
+|---|---|
+| Se eliminarían paquetes | Alto: revisá cuáles antes de recomendar el upgrade |
+| Updates de seguridad pendientes | Alto si el servicio está expuesto a Internet |
+| Paquetes retenidos (held) | Medio: alguien los fijó, preguntá por qué |
+| Paquetes huérfanos | Bajo o medio: ya no reciben parches |
+| Reinicio pendiente | El kernel o las libs parcheadas todavía no están en uso |
 
-## Lo que guardar en memoria
+## Al recomendar
 
-Seguí el flujo canónico de `host-memory` (`memory-write` → TOON). **No escribas en `./memoria/hosts/<host>.md`** — ese archivo es legacy, solo fallback de lectura.
+Proponé, sin ejecutar: snapshot o backup, primero seguridad, ventana de mantenimiento si hay reinicio, y cómo volver atrás.
 
-Observaciones sugeridas (`key` / `value`):
-- `patch.updates_total`, `patch.security_updates`, `patch.reboot_required`, `patch.upgrade_risk`
+## Qué guardar
 
-## Notas técnicas
-
-- Usa `apt list --upgradable` (Debian/Ubuntu), `dnf check-update` (RHEL/Fedora), `yum check-update` (CentOS 7)
-- `apt-get -s dist-upgrade` es simulación pura — no modifica nada
-- No corre `apt update` ni `dnf makecache` — usa el cache existente
-- La tool es read-only — no modifica nada en el servidor
-- Reboot detection: verifica existencia de `/var/run/reboot-required`
+`patch.updates_total`, `patch.security_updates`, `patch.reboot_required`, y `risk.patches` si hay seguridad pendiente.

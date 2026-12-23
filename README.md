@@ -27,23 +27,31 @@
   - [Requisitos](#requisitos)
 - [Arquitectura](#-arquitectura)
 - [Tools Disponibles](#-tools-disponibles)
-  - [debug](#-debug)
-  - [recon](#-recon)
-  - [k8s-debug](#-k8s-debug)
-  - [docker-debug](#-docker-debug)
-  - [network-debug](#-network-debug)
-  - [ssl-check](#-ssl-check)
-  - [digifort](#-digifort)
-  - [security-audit](#-security-audit)
-  - [patch-status](#-patch-status)
-  - [proxy-debug](#-proxy-debug)
-  - [memory](#-memory)
-  - [memory-relation](#-memory-relation)
-  - [Memoria (API canónica)](#-memoria-api-canónica)
-  - [opencode-sync](#-opencode-sync)
-  - [self-check](#-self-check)
+  - [debug](#debug)
+  - [recon](#recon)
+  - [docker-debug](#docker-debug)
+  - [k8s-debug](#k8s-debug)
+  - [network-debug](#network-debug)
+  - [ssl-check](#ssl-check)
+  - [proxy-debug](#proxy-debug)
+  - [patch-status](#patch-status)
+  - [security-audit](#security-audit)
+  - [digifort](#digifort)
+  - [memory-read-context](#memory-read-context)
+  - [memory-write](#memory-write)
+  - [memory-stale](#memory-stale)
+  - [memory-conflicts](#memory-conflicts)
+  - [memory-compact](#memory-compact)
+  - [memory-relation](#memory-relation)
+  - [memory-log-change](#memory-log-change)
+  - [memory-log-incident](#memory-log-incident)
+  - [memory](#memory)
+  - [self-check](#self-check)
+  - [opencode-sync](#opencode-sync)
 - [Memoria Persistente (TOON)](#-memoria-persistente-toon)
 - [Migración desde Markdown](#-migración-desde-markdown)
+- [Permisos](#-permisos)
+- [Tests](#-tests)
 - [Flujo de Trabajo](#-flujo-de-trabajo)
 - [Ejemplos de Uso](#-ejemplos-de-uso)
 - [Skills](#-skills)
@@ -97,7 +105,6 @@ powershell -ExecutionPolicy RemoteSigned -Command "iwr -useb https://raw.githubu
 | Paso | Comando |
 |------|---------|
 | Clonar | `git clone https://github.com/4h1g4L0w4/Sysadmin-AI-Ecosystem.git && cd Sysadmin-AI-Ecosystem` |
-| Dependencias | `cd .opencode && npm install && cd ..` |
 | Claves SSH | `cp ~/.ssh/id_ed25519 ssh-keys/` |
 | Credenciales | `cp .env.example .env` (opcional, solo Digifort) |
 | Iniciar | `opencode` |
@@ -105,8 +112,8 @@ powershell -ExecutionPolicy RemoteSigned -Command "iwr -useb https://raw.githubu
 ### Requisitos
 
 - [Git](https://git-scm.com)
-- [Node.js](https://nodejs.org) 18+
-- [OpenCode](https://opencode.ai) CLI: `npm install -g @opencode-ai/cli`
+- [OpenCode](https://opencode.ai/docs/) **2.x** (con la versión 1 las tools no cargan)
+- Docker o Node.js, solo para correr los tests
 - **SSH agent** cargado con la clave (si tiene passphrase):
   ```bash
   eval $(ssh-agent) && ssh-add ~/.ssh/id_ed25519
@@ -141,18 +148,22 @@ sysadmin-ai-ecosystem/
 └── .opencode/
     ├── package.json
     ├── commands/                  ← /diagnose /recon /audit /memory
-    ├── tools/                     ← Custom tools (auto-discovery OpenCode)
-    │   ├── debug, recon, docker-debug, k8s-debug, …
-    │   ├── memory-*, self-check, opencode-sync
-    ├── lib/                       ← Helpers (_ssh, _memory, _env, _root)
+    ├── plugins/sysadmin.ts        ← Registra las tools en OpenCode 2 y aplica permisos
+    ├── lib/
+    │   ├── tools/                 ← Código de cada tool
+    │   ├── _*.ts                  ← SSH, memoria, redacción de secretos, permisos
+    │   └── vendor/                ← TOON 4.4.0 (MIT), sin dependencias npm
+    ├── tests/
     └── skills/
         ├── host-memory/
         ├── security-audit/
         ├── patch-status/
-        └── proxy-debug/
+        ├── proxy-debug/
+        └── windows-admin/
 ```
 
-> Tools viven en `.opencode/tools/` (no en `plugin[]`). Helpers en `.opencode/lib/`.
+> OpenCode 2 no carga `.opencode/tools/`. Todo archivo en `.opencode/plugins/` se carga como plugin: los helpers van en `.opencode/lib/`.
+> Tras modificar una tool: `opencode service restart`.
 > Relaciones entre hosts viven en el **host profile** (`relations[]`).
 
 ### ⚙️ Cómo funciona
@@ -170,198 +181,211 @@ Usuario → "chequeá el servidor 192.168.1.50 que está lento"
     [debug] → SSH read-only
          │
          ▼
-    [memory-write] → batch observations → TOON
+    [memory-write] → batch observations → TOON + conflictos
          │
          ▼
-    [memory-conflicts] → resumen
+    Resumen
 ```
 
 ---
 
 ## 🧰 Tools Disponibles
 
-Cada tool se conecta por SSH al servidor, auto-detecta la clave en `ssh-keys/`, ejecuta comandos read-only y devuelve la información estructurada.
+Las tools de diagnóstico remoto se conectan por SSH, ejecutan solo comandos de lectura y ocultan los secretos conocidos de la salida. Si la conexión falla devuelven `SSH_ERROR` y ningún dato.
 
-### 🔬 debug
+Todas ellas aceptan además `host` (requerido), `port`, `username`, `identityFile` y `proxyJump`. La clave se toma de `ssh-keys/<host>`, de la única clave que haya en `ssh-keys/`, o de tu `~/.ssh/config`.
 
-Diagnóstico general del servidor. Sistemas, recursos, puertos y logs.
+### debug
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | Servidor remoto |
-| `port` | `number?` | Puerto SSH (22) |
-| `username` | `string?` | Usuario SSH |
-| `service` | `string?` | Servicio systemd a inspeccionar |
+Estado general de un servidor Linux por SSH, solo lectura: carga, memoria, disco, inodos, procesos, puertos, servicios fallidos y errores del journal. Usala ante 'está lento', 'está caído', 'tira errores' o cuando no haya una tool más específica. Con service agrega estado y logs de ese servicio.
 
-**Salida:** Kernel, uptime, OS, memoria, disco, load average, top procesos, puertos TCP, journald (50 líneas), servicios fallados. Si se especifica `service`: status + últimos logs.
+| Parámetro | Descripción |
+|---|---|
+| `service` | Unidad systemd a inspeccionar, ej. 'nginx' o 'postgresql@14-main' |
 
-### 🗺️ recon
+### recon
 
-Reconocimiento completo del servidor. Descubre qué está corriendo y cómo está configurado.
+Inventario de un servidor Linux por SSH, solo lectura: SO, servicios, puertos, contenedores, pods, runtimes, configs de proxy y directorios de aplicaciones. Usala con un servidor nuevo o ante '¿qué hay en este host?'. Para diagnosticar una falla usá debug.
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | Servidor remoto |
-| `port` | `number?` | Puerto SSH (22) |
-| `username` | `string?` | Usuario SSH |
+### docker-debug
 
-**Salida:** OS, systemd activos, top procesos, TCP/UDP listeners, Docker, Podman, k8s, versiones de runtimes (Node/Python/Go/Java/nginx/PostgreSQL/Redis), config de nginx/apache/caddy, directorios de apps, healthchecks locales.
+Diagnóstico de Docker en un servidor por SSH, solo lectura: contenedores, consumo, imágenes, redes, volúmenes y espacio. Con container agrega estado, límites, montajes, healthcheck y logs. De las variables de entorno muestra solo los nombres.
 
-### ☸️ k8s-debug
+| Parámetro | Descripción |
+|---|---|
+| `container` | Nombre o ID del contenedor a inspeccionar |
 
-Depuración de clústeres Kubernetes. Requiere `kubectl` configurado en el host remoto.
+### k8s-debug
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | Host con kubectl configurado |
-| `port` | `number?` | Puerto SSH (22) |
-| `username` | `string?` | Usuario SSH |
-| `namespace` | `string?` | Filtrar por namespace |
-| `pod` | `string?` | Pod específico (requiere namespace) |
+Diagnóstico de Kubernetes por SSH a un host con kubectl, solo lectura: nodos, pods, workloads, services, ingress, eventos y consumo. Con pod (y namespace) agrega describe, logs actuales y logs del contenedor anterior, útil ante CrashLoopBackOff, ImagePullBackOff o pods Pending.
 
-**Salida:** Nodos, namespaces, pods (wide), deployments, statefulsets, daemonsets, services, ingress, eventos ordenados, logs (con `--previous`), restart count, `top pods/nodes`.
+| Parámetro | Descripción |
+|---|---|
+| `namespace` | Namespace. Omitir para ver todos |
+| `pod` | Pod a inspeccionar. Requiere namespace |
 
-### 🐳 docker-debug
+### network-debug
 
-Depuración de contenedores Docker.
+Prueba la conectividad DESDE un servidor (host) HACIA un destino (target) por SSH, solo lectura: DNS, ping, ruta, HTTP y puertos TCP. Usala ante 'no llega', 'no resuelve' o sospecha de firewall. Para certificados usá ssl-check.
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | Servidor con Docker |
-| `port` | `number?` | Puerto SSH (22) |
-| `username` | `string?` | Usuario SSH |
-| `container` | `string?` | Container específico |
+| Parámetro | Descripción |
+|---|---|
+| `target` (requerido) | Hostname o IP de destino |
+| `targetPort` | Puerto TCP de destino a probar |
+| `test` | Prueba a correr (default: all) — `all`, `ping`, `dns`, `traceroute`, `mtr`, `http`, `ports` |
 
-**Salida:** `docker ps -a`, `stats --no-stream`, imágenes, redes, volúmenes. Si se especifica `container`: inspect, health, restart count, mounts, puertos publicados, logs.
+### ssl-check
 
-### 🌐 network-debug
+Revisa el certificado TLS de un destino (target) conectándose desde un servidor (host) por SSH, solo lectura: vencimiento y días restantes, emisor, SANs, cadena, verificación y versiones TLS aceptadas. Usala ante errores de certificado o HTTPS.
 
-Diagnóstico de conectividad desde el servidor.
+| Parámetro | Descripción |
+|---|---|
+| `target` (requerido) | Hostname a revisar, ej. 'example.com' |
+| `targetPort` | Puerto TLS (default: 443) |
+| `sni` | Nombre SNI (default: target) |
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | Servidor para ejecutar tests |
-| `target` | `string` | Destino a testear |
-| `port` | `number?` | Puerto SSH (22) |
-| `username` | `string?` | Usuario SSH |
-| `targetPort` | `number?` | Puerto destino para HTTP/probes |
-| `test` | `string?` | Tipo: `all`, `ping`, `dns`, `traceroute`, `mtr`, `http`, `ports` |
+### proxy-debug
 
-**Salida:** IPs locales, ruteo, ping, DNS (directo + reverso), traceroute, MTR, HTTP/HTTPS, conexiones activas, escaneo de puertos vía `/dev/tcp`.
+Diagnóstico de nginx, apache, caddy, traefik y haproxy en un servidor por SSH, solo lectura: test de config, vhosts y upstreams, errores recientes y resumen de 4xx/5xx. Usala ante 502, 504 o cuando un sitio detrás de un proxy no responde.
 
-### 🔒 ssl-check
+| Parámetro | Descripción |
+|---|---|
+| `mode` | auto: resumen (default), config, logs o full — `auto`, `config`, `logs`, `full` |
+| `proxy` | Limita a un proxy. Omitir para detectar — `nginx`, `apache`, `caddy`, `traefik`, `haproxy` |
+| `configPath` | Archivo o directorio de config no estándar. Requiere proxy |
+| `errorLog` | Ruta del log de errores no estándar. Requiere proxy |
+| `accessLog` | Ruta del access log no estándar. Requiere proxy |
 
-Verificación de certificados SSL/TLS.
+### patch-status
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | Servidor para ejecutar el check |
-| `target` | `string` | Hostname a verificar |
-| `port` | `number?` | Puerto SSH (22) |
-| `username` | `string?` | Usuario SSH |
-| `targetPort` | `number?` | Puerto HTTPS (443) |
-| `sni` | `string?` | SNI (default: target) |
+Actualizaciones pendientes de un servidor por SSH, solo lectura (apt, dnf, yum): totales, de seguridad, paquetes que se eliminarían, retenidos y reinicio pendiente. Usa el índice ya descargado e informa su antigüedad. Usala ante 'parches', 'updates' o antes de un upgrade.
 
-**Salida:** Fechas, subject, issuer, serial, fingerprint SHA-256, SANs, chain, verificación, ventanas de expiración (30/90 días), soporte TLS 1.2 y 1.3.
+| Parámetro | Descripción |
+|---|---|
+| `mode` | summary (default), full: lista completa, security: solo seguridad — `summary`, `full`, `security` |
 
-### 📹 digifort
+### security-audit
 
-Consulta el estado de un servidor Digifort (NVR) vía HTTP directo (no SSH). Lee credenciales de `.env` (`DIGIFORT_USER`, `DIGIFORT_PASS`) o permite pasarlas por parámetro.
+Auditoría de seguridad con Lynis por SSH: hardening index, warnings y sugerencias. Tarda varios minutos. No cambia la configuración del servidor; solo usa un directorio temporal que borra. Usala ante pedidos de auditoría, hardening o CIS.
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | IP del servidor Digifort |
-| `port` | `number?` | Puerto HTTP (8601) |
-| `username` | `string?` | Usuario (default: DIGIFORT_USER del .env) |
-| `password` | `string?` | Password (default: DIGIFORT_PASS del .env) |
-| `action` | `string?` | `usage`, `cameras`, `cameras-status`, `all` (default) |
-| `filter` | `string?` | Filtro por nombre/IP/descripción de cámara |
+| Parámetro | Descripción |
+|---|---|
+| `mode` | quick: top 10 (default). full: todos los hallazgos — `quick`, `full` |
+| `allowDownload` | Permite descargar Lynis si no está instalado. Solo con autorización del usuario |
 
-**Salida:**
-- **usage** — CPU, memoria, tráfico, conexiones activas del servidor
-- **cameras** — listado con nombre, IP, puerto y estado activa/inactiva
-- **cameras-status** — estado de grabación: ok/falla, uptime, horas de grabación, disco usado
-- **filter** — sin filter muestra solo cantidad + 5; con filter, todas las coincidencias
+### digifort
 
-### 🛡️ security-audit
+Estado de un servidor Digifort (NVR) por su API HTTP, solo lectura: uso del servidor, cámaras y grabación. Usala ante cámaras caídas o que no graban. Las credenciales salen de .env; no las pidas en el chat.
 
-Ejecuta Lynis security audit en el servidor remoto. Descarga Lynis a `/tmp` si no está instalado. Read-only, sin sudo.
+| Parámetro | Descripción |
+|---|---|
+| `host` (requerido) | IP o hostname del servidor Digifort |
+| `port` | Puerto HTTP (default: 8601) |
+| `action` | Qué consultar (default: all) — `all`, `usage`, `cameras`, `cameras-status` |
+| `filter` | Filtra cámaras por nombre, IP o descripción. Sin filtro lista las que fallan y un resumen |
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | Servidor remoto |
-| `port` | `number?` | Puerto SSH (22) |
-| `username` | `string?` | Usuario SSH |
-| `identityFile` | `string?` | Clave SSH (auto-detectada) |
-| `mode` | `string?` | `quick` (default, resumen) o `full` (reporte completo) |
+### memory-read-context
 
-**Salida (quick):** Hardening Index, cantidad de warnings/suggestions, top 10 de cada uno.
-**Salida (full):** Reporte Lynis completo (formato key=value).
+Lee lo que ya se sabe de un servidor: salud, servicios, puertos, facts vigentes, riesgos, relaciones y datos vencidos. Usala antes de diagnosticar un host conocido.
 
-### 📦 patch-status
+| Parámetro | Descripción |
+|---|---|
+| `host` (requerido) | Hostname, IP o alias del servidor |
 
-Estado de parches y actualizaciones del servidor. Detecta apt (Debian/Ubuntu), dnf (Fedora/RHEL) y yum (CentOS 7).
+### memory-write
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | Servidor remoto |
-| `port` | `number?` | Puerto SSH (22) |
-| `username` | `string?` | Usuario SSH |
-| `identityFile` | `string?` | Clave SSH (auto-detectada) |
-| `mode` | `string?` | `summary` (default), `full`, `security` |
+Guarda en memoria lo observado de un servidor. Llamala una sola vez al final, con todos los hallazgos del turno. Nunca incluyas contraseñas ni tokens.
 
-**Salida (summary):** OS y package manager, total updates (security vs regular), reboot pending, paquetes que se eliminarían, held/orphaned, top 10 security updates.
-**Salida (full):** Listado completo de paquetes upgradables, simulated dist-upgrade, held, orphaned.
-**Salida (security):** Solo los paquetes con update de seguridad.
+| Parámetro | Descripción |
+|---|---|
+| `host` (requerido) | Hostname, IP o alias del servidor |
+| `observations` (requerido) |  |
 
-### 🌐 proxy-debug
+### memory-stale
 
-Diagnóstico de reverse proxies. Detecta automáticamente nginx, apache, caddy, traefik, haproxy y extrae configuración, logs de error y resumen de 5xx/4xx.
+Lista los datos vencidos de un servidor, con la fecha en que vencieron.
 
-| Parámetro | Tipo | Descripción |
-|-----------|------|-------------|
-| `host` | `string` | Servidor remoto |
-| `port` | `number?` | Puerto SSH (22) |
-| `username` | `string?` | Usuario SSH |
-| `identityFile` | `string?` | Clave SSH (auto-detectada) |
-| `mode` | `string?` | `auto` (default), `config`, `logs`, `full` |
-| `proxy` | `string?` | Forzar proxy específico: `nginx`, `apache`, `caddy`, `traefik`, `haproxy` |
+| Parámetro | Descripción |
+|---|---|
+| `host` (requerido) | Hostname, IP o alias del servidor |
 
-**Salida (auto):** Proxy + versión, syntax check, server names/puertos clave, últimas 10 líneas de error log, resumen 4xx/5xx.
-**Salida (config):** Config extract puro (listen, server_name, proxy_pass, VirtualHost, etc.).
-**Salida (logs):** Error log + resumen access log.
-**Salida (full):** Todo sin resumir.
+### memory-conflicts
 
-### 🧠 Memoria (API canónica)
+Detecta contradicciones en la memoria de un servidor: servicio activo con puerto cerrado, riesgos abiertos que ya se resolvieron o que vencieron sin revalidar.
 
-Usá las tools **especializadas** en el flujo normal:
+| Parámetro | Descripción |
+|---|---|
+| `host` (requerido) | Hostname, IP o alias del servidor |
 
-| Tool | Uso |
-|------|-----|
-| `memory-read-context` | Leer vista TOON del host |
-| `memory-write` | Batch write de observations (JSON) |
-| `memory-stale` | Facts vencidos |
-| `memory-conflicts` | Contradicciones en el perfil |
-| `memory-compact` | Compactar entity desde observations |
-| `memory-relation` | add/list relaciones host↔host |
-| `memory-log-change` | Registrar cambio aplicado (`sysadmin.change.v1`) |
-| `memory-log-incident` | Registrar incidente (`sysadmin.incident.v1`) |
-| `memory` | Router admin — preferí `action=init` |
+### memory-compact
 
-Relaciones (`proxiesa`, `depende-de`, `conecta-a`, `balancea-a`, `es-clon-de`) se guardan en el host profile.
+Mantenimiento: reconstruye el perfil de un servidor con las observaciones de todas las semanas. Con prune elimina facts y riesgos resueltos con más de 90 días de vencidos; usalo solo si el usuario lo pide.
 
-### 🔄 opencode-sync
+| Parámetro | Descripción |
+|---|---|
+| `host` (requerido) | Hostname, IP o alias del servidor |
+| `prune` | Eliminar lo vencido hace más de 90 días (default: false) |
 
-Verifica el layout `.opencode/tools/` + `.opencode/lib/` tras un `git pull`. Las tools se auto-descubren — **no** hay que registrarlas en `plugin[]`.
+### memory-relation
 
-| Parámetro | Tipo | Default | Descripción |
-|-----------|------|---------|-------------|
-| `pull` | `boolean?` | `false` | `git pull --ff-only` antes de escanear |
-| `branch` | `string?` | `main` | Rama para pull |
+Registra (add) o lista (list) relaciones entre servidores, clusters y servicios.
 
-### ✅ self-check
+| Parámetro | Descripción |
+|---|---|
+| `action` (requerido) | add o list — `add`, `list` |
+| `host` | Para list: servidor a consultar |
+| `from` | Para add: origen. Host, o cluster:<nombre> / service:<nombre> |
+| `relation` | Para add: tipo de relación — `proxea-a`, `depende-de`, `conecta-a`, `balancea-a`, `es-clon-de`, `member-of`, `hosts`, `runs-on` |
+| `to` | Para add: destino, con el mismo formato que from |
 
-Verifica instalación: plugins vs disco, skills, schemas TOON, SSH keys, dependencias npm. Bajo demanda (errores de ecosistema o pedido del usuario).
+### memory-log-change
+
+Registra un cambio ya aplicado en un servidor con autorización del usuario (reinicio, edición de config, fix).
+
+| Parámetro | Descripción |
+|---|---|
+| `host` (requerido) | Hostname, IP o alias del servidor |
+| `summary` (requerido) | Qué cambió y por qué |
+| `action` | Default: applied — `applied`, `rolledback`, `in-progress` |
+| `evidence` | Salida que lo comprueba |
+| `id` | Id propio. Omitir para generarlo |
+
+### memory-log-incident
+
+Registra un incidente diagnosticado en un servidor, esté resuelto o no.
+
+| Parámetro | Descripción |
+|---|---|
+| `host` (requerido) | Hostname, IP o alias del servidor |
+| `summary` (requerido) | Qué pasó y la causa |
+| `severity` | Default: warning — `critical`, `high`, `warning`, `low`, `info` |
+| `status` (requerido) | Estado actual del incidente — `open`, `mitigated`, `resolved` |
+| `evidence` | Salida que lo respalda |
+| `opened_at` | ISO 8601 (default: ahora) |
+| `resolved_at` | ISO 8601 (default: ahora, si status es resolved) |
+| `id` | Id propio. Omitir para generarlo |
+
+### memory
+
+Administración de la memoria: init crea los directorios; migrate repara archivos TOON escritos a mano. migrate solo simula salvo apply=true, que requiere que el usuario haya visto y aprobado la simulación.
+
+| Parámetro | Descripción |
+|---|---|
+| `action` (requerido) | init o migrate — `init`, `migrate` |
+| `apply` | Para migrate: escribir los cambios, con backup |
+
+### self-check
+
+Verifica el ecosistema local: permisos, skills, claves y que la memoria sea legible. Usala si falla una tool o si el usuario lo pide, no al iniciar cada chat.
+
+### opencode-sync
+
+Actualiza este repo con git pull --ff-only y verifica el resultado. Solo si el usuario lo pide.
+
+| Parámetro | Descripción |
+|---|---|
+| `pull` | Hacer git pull (default: false, solo verifica) |
+| `branch` | Rama (default: main) |
 
 ---
 
@@ -452,19 +476,26 @@ recommended_next_tools[2]: debug,recon
 
 ### Legacy Markdown
 
-Los archivos `memoria/hosts/*.md` e `memoria/incidentes/*.md` **NO se borran**. Se mantienen como fallback para hosts sin contexto TOON. La IA lee views/ primero; si no existe, cae a Markdown.
+Los archivos `memoria/hosts/*.md` y `memoria/incidentes/*.md` **no se borran**: quedan como respaldo de lectura para hosts sin perfil TOON.
 
-### Mejoras de Memoria (Fases 1-3)
+### Reparar archivos escritos a mano
 
-| Fase | Mejora | Descripción |
-|------|--------|-------------|
-| 1A | **Merge tiebreaker** | Al consolidar, `newOrBetter()` elige entre dato entrante y existente según: fecha más reciente **o** confianza más alta. Evita que datos viejos sobreescriban información fresca |
-| 1B | **Auto-roles** | `SERVICE_ROLE_MAP` deriva automáticamente el rol del host según los servicios detectados (nginx → `reverse-proxy`, docker → `container-host`, postgresql → `database`, etc.) |
-| 1C | **Redundancia** | `hasRedundantObservations()` detecta observaciones duplicadas antes de escribir. AGENTS.md instruye al agente a compactar observaciones similares en una sola |
-| 2A | **Relaciones** | `memory-relation.ts` permite crear y listar relaciones dirigidas entre entidades (ej: host → service, service → cluster) |
-| 2B | **Contexto con relaciones** | `renderHostContext()` ahora incluye las relaciones visibles en la vista de contexto, dando visibilidad al agente de cómo se conectan las entidades |
-| 3A | **Evidencia truncada** | `appendObservations()` trunca la evidencia a 5KB (aplica `redactSecrets()` + slice) antes de persistir, ahorrando tokens |
-| 3C | **Semana ISO corregida** | `obsWeekKey()` usa el algoritmo ISO 8601 basado en jueves, asegurando que observaciones de una misma semana se agrupen correctamente |
+`memory action=migrate` muestra qué cambiaría sin escribir nada. Con `apply=true` pide confirmación, guarda los originales en `.backup/` y repara. Ninguna tool pisa un archivo que no puede leer.
+
+## 🔐 Permisos
+
+- Las tools de diagnóstico corren sin preguntar.
+- Todo `ssh`, `scp` o `rsync` manual pide confirmación, aunque hayas elegido "permitir siempre". Lo mismo la edición manual de `memoria/entities` y `memoria/events`.
+- También piden confirmación: descargar Lynis en un servidor, `git pull` y `migrate` con `apply=true`.
+- `.env` y `ssh-keys/` están vedados para la tool de lectura. Un comando de shell que hayas autorizado sí puede leerlos.
+
+Para el resto de los comandos rigen las reglas de `opencode.json` más tus aprobaciones guardadas, que conviene revisar cada tanto con `opencode api permission.saved.list`.
+
+## 🧪 Tests
+
+```bash
+docker run --rm -v "$PWD/.opencode:/w" -w /w node:22 sh -c 'npm ci && npm run typecheck && npm test'
+```
 
 ---
 
@@ -477,9 +508,8 @@ graph TD
     B -->|Sí| D[memory-read-context]
     C --> E[Tool/s según síntomas]
     D --> E
-    E --> G[memory-write batch]
-    G --> H[memory-conflicts]
-    H --> I{Cambio autorizado?}
+    E --> G[memory-write batch + conflictos]
+    G --> I{Cambio autorizado?}
     I -->|Sí| J[memory-log-change]
     I -->|No| K[Resumen]
     J --> L[memory-log-incident si aplica]
@@ -510,7 +540,7 @@ Commands TUI: `/diagnose <host>`, `/recon <host>`, `/audit <host>`, `/memory <ho
 | *"qué sabe la memoria sobre db1"* | `memory-read-context host=db1` |
 | *"inicializá la memoria"* | `memory action=init` |
 | *"registrá que reinicié nginx en web1"* | `memory-log-change host=web1 summary=...` |
-| *"vinculá web1 como proxy de api1"* | `memory-relation action=add from=web1 relation=proxiesa to=api1` |
+| *"vinculá web1 como proxy de api1"* | `memory-relation action=add from=web1 relation=proxea-a to=api1` |
 | *"verificá la instalación"* | `self-check` |
 | *"sincronizá / verificá tools después del pull"* | `opencode-sync` o `self-check` |
 
@@ -532,14 +562,7 @@ La memoria canónica del proyecto migró de Markdown (`memoria/hosts/*.md`) a **
 - Las tools existentes siguen funcionando sin cambios
 - La falla de memoria no rompe el diagnóstico
 
-**Para migrar datos existentes:**
-
-```bash
-opencode
-> memory action=init
-# Luego, para cada host con Markdown legacy:
-> memory action=compact-host host=<ip>
-```
+Para pasar un host del formato viejo, pedile a la IA que lea su `.md` y guarde los datos con `memory-write`.
 
 ---
 
@@ -551,6 +574,7 @@ opencode
 | [security-audit](.opencode/skills/security-audit/SKILL.md) | Cuándo y cómo ejecutar auditorías Lynis, interpretar resultados, persistir hallazgos |
 | [patch-status](.opencode/skills/patch-status/SKILL.md) | Evaluación de actualizaciones pendientes, compatibilidad y riesgos de upgrade |
 | [proxy-debug](.opencode/skills/proxy-debug/SKILL.md) | Diagnóstico de reverse proxies, interpretación de errores comunes |
+| [windows-admin](.opencode/skills/windows-admin/SKILL.md) | Diagnóstico de solo lectura en Windows por OpenSSH y PowerShell |
 
 ---
 
@@ -572,12 +596,12 @@ opencode
 - [x] **AGENTS.md slim + bootstrap lazy** — sin sync/self-check en cada chat
 - [x] **memory-log-change / memory-log-incident** — schemas v1 tipados
 - [x] **Commands** — `/diagnose` `/recon` `/audit` `/memory`
-- [x] **Permissions OpenCode** — protect .env/ssh-keys, bash ask, memoria allow
+- [x] **Permisos** — SSH manual siempre pregunta, `.env` y `ssh-keys/` protegidos
 - [ ] **`db-query`** — consultas SQL read-only a PostgreSQL/MySQL
 - [ ] **`ansible-run`** — ejecución de playbooks Ansible para remediación
 - [ ] **`prometheus-mcp`** — integración con Prometheus para métricas
 - [ ] **Soporte multi-key** — selección automática de la clave correcta por host
-- [x] **Migrar a `.opencode/tools/` + `lib/`** — auto-discovery nativo (fix plugin[] rotos)
+- [x] **Plugin de OpenCode 2** — reemplaza `.opencode/tools/`
 - [ ] **observations_suggested** en tools de diagnóstico
 
 ---

@@ -1,64 +1,63 @@
-import { encode as toonEncode, decode as toonDecode } from "@toon-format/toon";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "fs";
-import { readFile, writeFile, rename, mkdir } from "fs/promises";
+import { createHash } from "crypto";
+import { existsSync } from "fs";
+import { mkdir, readdir } from "fs/promises";
 import path from "path";
+import { redactSecrets } from "./_redact";
 import { projectRoot } from "./_root";
+import { InputError } from "./_tool";
+import { readToon, withLock, writeToon } from "./_toon";
 
-/* ── Types ─────────────────────────────────────────────────────── */
+/* ── Tipos ──────────────────────────────────────────────────────── */
 
-export interface Observation {
+export type Scalar = string | number | boolean;
+
+interface Provenance {
+  source: string;
+  observed_at: string;
+  confidence: number;
+  ttl_days: number;
+}
+
+export interface Observation extends Provenance {
   id: string;
   entity: string;
   key: string;
-  value: string | number | boolean;
-  source: string;
-  observed_at: string;
-  confidence: number;
-  ttl_days: number;
-  evidence?: string;
+  value: Scalar;
+  evidence: string;
 }
 
-export interface ServiceRow {
+/** Observación ya validada, con los campos opcionales que solo usa el perfil. */
+export interface ObservationInput extends Observation {
+  severity?: string;
+  status?: string;
+  port?: string;
+}
+
+export interface ServiceRow extends Provenance {
   name: string;
   status: string;
-  enabled: string | boolean;
-  port?: string;
-  source: string;
-  observed_at: string;
-  confidence: number;
-  ttl_days: number;
+  enabled: Scalar;
+  port: string;
 }
 
-export interface PortRow {
+export interface PortRow extends Provenance {
   proto: string;
   port: string;
   process: string;
   bind: string;
   state: string;
-  source: string;
-  observed_at: string;
-  confidence: number;
-  ttl_days: number;
 }
 
-export interface FactRow {
+export interface FactRow extends Provenance {
   key: string;
-  value: string | number | boolean;
-  source: string;
-  observed_at: string;
-  confidence: number;
-  ttl_days: number;
+  value: Scalar;
 }
 
-export interface RiskRow {
+export interface RiskRow extends Provenance {
   id: string;
   severity: string;
   summary: string;
   status: string;
-  source: string;
-  observed_at: string;
-  confidence: number;
-  ttl_days: number;
 }
 
 export interface RelationRow {
@@ -81,762 +80,462 @@ export interface HostProfile {
   facts: FactRow[];
   known_risks: RiskRow[];
   relations: RelationRow[];
+  [extra: string]: unknown;
 }
 
-export interface HostServiceView {
-  name: string;
-  status: string;
-  port: string;
-  last_seen: string;
+export const SEVERITIES = ["critical", "high", "warning", "low", "info"] as const;
+export const RISK_STATUS = ["open", "mitigated", "resolved"] as const;
+
+/* ── Rutas ──────────────────────────────────────────────────────── */
+
+const at = (...p: string[]) => path.join(projectRoot(), "memoria", ...p);
+
+export const memoryPaths = {
+  hosts: () => at("entities", "hosts"),
+  services: () => at("entities", "services"),
+  clusters: () => at("entities", "clusters"),
+  observations: () => at("events", "observations"),
+  incidents: () => at("events", "incidents"),
+  changes: () => at("events", "changes"),
+  audit: () => at("events", "audit"),
+  views: () => at("views", "host-context"),
+  schemas: () => at("schemas"),
+};
+
+export async function ensureMemoryLayout(): Promise<void> {
+  await Promise.all(Object.values(memoryPaths).map((d) => mkdir(d(), { recursive: true })));
 }
 
-export interface HostPortView {
-  proto: string;
-  port: string;
-  process: string;
-  state: string;
-  last_seen: string;
+/* ── Helpers ────────────────────────────────────────────────────── */
+
+export function sanitizeEntityId(input: string): string {
+  const safe = String(input ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^host:/, "")
+    .replace(/[^a-z0-9@._-]/g, "_")
+    .replace(/\.\./g, "_")
+    .replace(/^[._-]+/, "")
+    .slice(0, 128);
+  return safe || "unknown";
 }
 
-export interface HostRiskView {
-  id: string;
-  severity: string;
-  summary: string;
-  last_seen: string;
+export const nowIso = () => new Date().toISOString();
+
+/** Semana ISO 8601 en UTC, ej. 2026-W53. */
+export function obsWeekKey(date = new Date()): string {
+  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7)); // jueves de la misma semana
+  const jan1 = Date.UTC(d.getUTCFullYear(), 0, 1);
+  const week = Math.ceil(((d.getTime() - jan1) / 86_400_000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
 }
 
-export interface StaleFactView {
+const slug = (s: string) =>
+  s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
+
+/* ── Normalización ──────────────────────────────────────────────── */
+
+export function normalizeSeverity(value: unknown): string {
+  const s = String(value ?? "").toLowerCase();
+  return (SEVERITIES as readonly string[]).includes(s) ? s : "warning";
+}
+
+export function normalizePortState(value: unknown): string {
+  const s = String(value ?? "").toLowerCase();
+  return /^(listen|listening|open|true)$/.test(s) ? "listening" : s;
+}
+
+/** Lleva cualquier forma vista en perfiles reales al esquema v1. No descarta campos extra. */
+export function normalizeProfile(raw: any, host: string): HostProfile {
+  const { risks, ...rest } = raw ?? {};
+  const list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  const lastSeen = String(rest.last_seen ?? nowIso());
+
+  const known_risks = [...list(rest.known_risks), ...list(risks)].map((r): RiskRow => {
+    if (r.id !== undefined) {
+      return { ...r, id: String(r.id), summary: String(r.summary ?? ""), severity: normalizeSeverity(r.severity), status: String(r.status ?? "open").toLowerCase() };
+    }
+    // Forma escrita a mano: {risk, detail, observed_at}, con el estado dentro del texto.
+    const detail = String(r.detail ?? "");
+    return {
+      id: slug(String(r.risk ?? detail)) || "sin-id",
+      severity: "warning",
+      summary: `${r.risk ?? ""}: ${detail}`,
+      status: /^resuelto/i.test(detail) ? "resolved" : /^mitigado/i.test(detail) ? "mitigated" : "open",
+      source: "legacy",
+      observed_at: String(r.observed_at ?? lastSeen),
+      confidence: 0.8,
+      ttl_days: 30,
+    };
+  });
+
+  return {
+    ...rest,
+    schema: "sysadmin.host-profile.v1",
+    entity: String(rest.entity ?? `host:${host}`),
+    host: String(rest.host ?? host),
+    last_seen: lastSeen,
+    roles: list(rest.roles).map(String),
+    services: list(rest.services).map((s) => ({ ...s, name: String(s.name), port: String(s.port ?? "") })),
+    ports: list(rest.ports).map((p) => ({ ...p, port: String(p.port), state: normalizePortState(p.state) })),
+    facts: list(rest.facts),
+    known_risks,
+    relations: list(rest.relations),
+  };
+}
+
+/* ── Acceso a perfiles ──────────────────────────────────────────── */
+
+const profilePath = (id: string) => path.join(memoryPaths.hosts(), `${id}.toon`);
+
+/**
+ * Id del perfil para un nombre, hostname o IP. Evita crear un perfil duplicado cuando el
+ * usuario nombra por IP a un host guardado con su alias.
+ */
+export async function resolveHostId(host: string): Promise<string> {
+  const id = sanitizeEntityId(host);
+  if (existsSync(profilePath(id)) || !existsSync(memoryPaths.hosts())) return id;
+  const matches: string[] = [];
+  for (const f of await readdir(memoryPaths.hosts())) {
+    if (!f.endsWith(".toon")) continue;
+    try {
+      const p = normalizeProfile(await readToon(path.join(memoryPaths.hosts(), f)), f);
+      const ip = p.facts.find((x) => x.key === "host.ip")?.value;
+      if (String(p.hostname ?? "").toLowerCase() === id || String(ip ?? "") === id) matches.push(f.slice(0, -5));
+    } catch {
+      // un perfil ilegible no impide buscar en los demás
+    }
+  }
+  return matches.length === 1 ? matches[0] : id;
+}
+
+export async function loadProfile(host: string): Promise<HostProfile | null> {
+  const id = await resolveHostId(host);
+  const raw = await readToon(profilePath(id));
+  return raw ? normalizeProfile(raw, id) : null;
+}
+
+/** Lee, modifica y guarda un perfil bajo lock, y regenera su vista. */
+export async function updateProfile(
+  host: string,
+  change: (p: HostProfile) => void,
+  { create = true } = {},
+): Promise<HostProfile | null> {
+  const id = await resolveHostId(host);
+  return withLock(profilePath(id), async () => {
+    const raw = await readToon(profilePath(id));
+    if (!raw && !create) return null;
+    const profile = normalizeProfile(raw ?? { host: id }, id);
+    change(profile);
+    profile.last_seen = nowIso();
+    await writeToon(profilePath(id), profile);
+    await writeToon(path.join(memoryPaths.views(), `${id}.toon`), buildContext(profile));
+    return profile;
+  });
+}
+
+/* ── Merge ──────────────────────────────────────────────────────── */
+
+type Dated = { observed_at: string; confidence: number };
+
+function mergeBy<T extends Dated>(keyOf: (row: T) => string) {
+  return (existing: T[], incoming: T[]): T[] => {
+    const map = new Map(existing.map((r) => [keyOf(r), r]));
+    for (const row of incoming) {
+      const cur = map.get(keyOf(row));
+      if (!cur) {
+        map.set(keyOf(row), row);
+        continue;
+      }
+      const a = Date.parse(row.observed_at);
+      const b = Date.parse(cur.observed_at) || 0;
+      if (a > b || (a === b && row.confidence >= cur.confidence)) map.set(keyOf(row), row);
+    }
+    return [...map.values()];
+  };
+}
+
+export const mergeServices = mergeBy<ServiceRow>((s) => s.name);
+export const mergePorts = mergeBy<PortRow>((p) => `${p.proto}:${p.port}`);
+export const mergeFacts = mergeBy<FactRow>((f) => f.key);
+export const mergeRisks = mergeBy<RiskRow>((r) => r.id);
+export const mergeRelations = mergeBy<RelationRow>((r) => `${r.from}|${r.relation}|${r.to}`);
+
+const SERVICE_STATE = /^(active|inactive|failed|running|stopped|activating|exited|enabled|disabled|unknown)$/i;
+
+/** Cada observación va a una sola tabla: services, ports, known_risks o facts. */
+export function applyObservations(p: HostProfile, observations: ObservationInput[]): void {
+  const services: ServiceRow[] = [];
+  const ports: PortRow[] = [];
+  const facts: FactRow[] = [];
+  const risks: RiskRow[] = [];
+
+  for (const o of observations) {
+    const meta = { source: o.source, observed_at: o.observed_at, confidence: o.confidence, ttl_days: o.ttl_days };
+    const port = o.key.match(/^port\.(tcp|udp)\.(\d+)$/);
+    if (o.key.startsWith("risk.")) {
+      const id = o.key.slice(5);
+      const prev = p.known_risks.find((r) => r.id === id);
+      risks.push({ id, severity: normalizeSeverity(o.severity ?? prev?.severity), summary: String(o.value), status: o.status ?? "open", ...meta });
+    } else if (port) {
+      const prev = p.ports.find((x) => x.proto === port[1] && x.port === port[2]);
+      ports.push({ proto: port[1], port: port[2], process: prev?.process ?? "", bind: prev?.bind ?? "", state: normalizePortState(o.value), ...meta });
+    } else if (o.key.startsWith("service.") && SERVICE_STATE.test(String(o.value))) {
+      const name = o.key.slice(8);
+      const prev = p.services.find((s) => s.name === name);
+      services.push({ name, status: String(o.value), enabled: prev?.enabled ?? "unknown", port: String(o.port ?? prev?.port ?? ""), ...meta });
+    } else {
+      facts.push({ key: o.key, value: o.value, ...meta });
+    }
+  }
+
+  p.services = mergeServices(p.services, services);
+  p.ports = mergePorts(p.ports, ports);
+  p.facts = mergeFacts(p.facts, facts);
+  p.known_risks = mergeRisks(p.known_risks, risks);
+  if (p.roles.length === 0) p.roles = deriveRoles(p.services);
+}
+
+const SERVICE_ROLE: Record<string, string> = {
+  nginx: "reverse-proxy", apache2: "reverse-proxy", httpd: "reverse-proxy", caddy: "reverse-proxy",
+  traefik: "reverse-proxy", haproxy: "reverse-proxy", docker: "container-host", containerd: "container-host",
+  kubelet: "kubernetes-node", "kube-apiserver": "kubernetes-node", postgresql: "database-host",
+  mysqld: "database-host", mysql: "database-host", mariadb: "database-host", mongod: "database-host",
+  redis: "cache-host", "redis-server": "cache-host", memcached: "cache-host", jenkins: "ci-cd",
+  prometheus: "monitoring", grafana: "monitoring", influxdb: "monitoring",
+};
+
+export function deriveRoles(services: ServiceRow[]): string[] {
+  return [...new Set(services.map((s) => SERVICE_ROLE[s.name]).filter(Boolean))].sort();
+}
+
+/* ── Salud, vencidos, conflictos ────────────────────────────────── */
+
+export function assessHealth(p: HostProfile): { health: string; role: string; reason: string } {
+  const open = p.known_risks.filter((r) => r.status === "open");
+  const critical = open.filter((r) => r.severity === "critical" || r.severity === "high");
+  const warning = open.filter((r) => r.severity === "warning");
+  const top = critical.length ? critical : warning;
+  return {
+    health: critical.length ? "critical" : warning.length ? "warning" : "ok",
+    role: p.roles.join(" + ") || "unknown",
+    reason: top.length ? top.map((r) => r.id).join(", ") : "sin riesgos abiertos",
+  };
+}
+
+export interface StaleRow {
   key: string;
-  value: string | number | boolean;
+  value: Scalar;
   observed_at: string;
   ttl_days: number;
   expired_since: string;
 }
 
-export interface HostRelationView {
-  from: string;
-  relation: string;
-  to: string;
-  observed_at: string;
-}
-
-export interface HostContext {
-  schema: string;
-  entity: string;
-  generated_at: string;
-  summary: { health: string; role: string; reason: string };
-  current_services: HostServiceView[];
-  current_ports: HostPortView[];
-  open_risks: HostRiskView[];
-  relations: HostRelationView[];
-  stale_facts: StaleFactView[];
-  recommended_next_tools: string[];
+export function detectStale(p: HostProfile, now = Date.now()): StaleRow[] {
+  const rows: (Provenance & { key: string; value: Scalar })[] = [
+    ...p.facts,
+    ...p.services.map((s) => ({ ...s, key: `service.${s.name}`, value: s.status })),
+    ...p.ports.map((x) => ({ ...x, key: `port.${x.proto}.${x.port}`, value: x.state })),
+  ];
+  return rows.flatMap((r) => {
+    const expires = Date.parse(r.observed_at) + r.ttl_days * 86_400_000;
+    // Fecha o TTL ilegibles cuentan como vencidos: no se puede afirmar que sigan vigentes.
+    if (expires > now) return [];
+    const expired_since = Number.isFinite(expires) ? new Date(expires).toISOString() : "desconocido";
+    return [{ key: r.key, value: r.value, observed_at: r.observed_at, ttl_days: r.ttl_days, expired_since }];
+  });
 }
 
 export interface Conflict {
   type: string;
   severity: string;
   description: string;
-  entity: string;
-  sources: string[];
 }
 
-/* ── Paths ──────────────────────────────────────────────────────── */
+export function detectConflicts(p: HostProfile, now = Date.now()): Conflict[] {
+  const out: Conflict[] = [];
+  const up = (s: ServiceRow) => /^(active|running)$/i.test(s.status);
 
-const ROOT = projectRoot();
-
-const DIRS = {
-  hosts: () => path.join(ROOT, "memoria", "entities", "hosts"),
-  services: () => path.join(ROOT, "memoria", "entities", "services"),
-  clusters: () => path.join(ROOT, "memoria", "entities", "clusters"),
-  observations: () => path.join(ROOT, "memoria", "events", "observations"),
-  incidents: () => path.join(ROOT, "memoria", "events", "incidents"),
-  changes: () => path.join(ROOT, "memoria", "events", "changes"),
-  views: () => path.join(ROOT, "memoria", "views", "host-context"),
-  schemas: () => path.join(ROOT, "memoria", "schemas"),
-};
-
-/* ── Helpers ────────────────────────────────────────────────────── */
-
-const SECRET_RE = /(?:password|passwd|secret|token|private_key|api_key|auth)\s*[:=]\s*['"]?\S+['"]?/gi;
-const IP_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
-
-export function redactSecrets(input: string): string {
-  return input.replace(SECRET_RE, (m) => {
-    const sep = m.includes(":") ? ":" : "=";
-    const key = m.split(sep)[0];
-    return `${key}${sep} [REDACTED]`;
-  }).replace(IP_RE, (ip) => {
-    const parts = ip.split(".");
-    return `${parts[0]}.${parts[1]}.x.x`;
-  });
-}
-
-export function sanitizeEntityId(input: string): string {
-  if (!input || typeof input !== "string") return "unknown";
-  let safe = input.trim().toLowerCase();
-  safe = safe.replace(/[^a-z0-9@._-]/g, "_");
-  safe = safe.replace(/\.\./g, "_");
-  safe = safe.replace(/^[._-]+/, "");
-  safe = safe.slice(0, 128);
-  return safe || "unknown";
-}
-
-export function nowIso(): string {
-  return new Date().toISOString();
-}
-
-export function obsWeekKey(date?: Date): string {
-  const d = date || new Date();
-  const target = new Date(d);
-  target.setHours(0, 0, 0, 0);
-  // ISO week: Thursday-based. Find the Thursday of the same week.
-  const day = target.getDay() || 7; // Mon=1 .. Sun=7
-  target.setDate(target.getDate() + 4 - day); // Thursday of the same ISO week
-  const year = target.getFullYear();
-  const jan1 = new Date(year, 0, 1);
-  const days = Math.floor((target.getTime() - jan1.getTime()) / 86400000);
-  const week = Math.ceil((days + jan1.getDay() + 1) / 7);
-  return `${year}-W${String(week).padStart(2, "0")}`;
-}
-
-
-
-/* ── TOON File I/O ─────────────────────────────────────────────── */
-
-export async function readToonFile<T>(filePath: string, fallback: T): Promise<T> {
-  if (!existsSync(filePath)) return fallback;
-  const raw = await readFile(filePath, "utf-8");
-  if (!raw.trim()) return fallback;
-  try {
-    const decoded = toonDecode(raw);
-    return decoded as T;
-  } catch (err: any) {
-    throw new Error(
-      `Corrupt TOON file: ${filePath} — ${err?.message || err}. Fix or delete manually.`,
-    );
-  }
-}
-
-export async function writeToonFile(filePath: string, data: unknown): Promise<void> {
-  const dir = path.dirname(filePath);
-  if (!existsSync(dir)) await mkdir(dir, { recursive: true });
-  const toon = toonEncode(data);
-  const tmp = filePath + ".tmp";
-  await writeFile(tmp, toon, "utf-8");
-  try {
-    renameSync(tmp, filePath);
-  } catch {
-    await rename(tmp, filePath);
-  }
-}
-
-/* ── Layout ─────────────────────────────────────────────────────── */
-
-export async function ensureMemoryLayout(): Promise<void> {
-  for (const d of Object.values(DIRS)) {
-    const dir = d();
-    if (!existsSync(dir)) await mkdir(dir, { recursive: true });
-  }
-}
-
-const MAX_EVIDENCE_LENGTH = 5_000;
-
-/* ── Observations ───────────────────────────────────────────────── */
-
-export async function appendObservations(observations: Observation[]): Promise<void> {
-  if (observations.length === 0) return;
-
-  const cleaned: Observation[] = observations.map((o) => ({
-    ...o,
-    evidence: o.evidence
-      ? redactSecrets(o.evidence).slice(0, MAX_EVIDENCE_LENGTH)
-      : undefined,
-  }));
-
-  const week = obsWeekKey();
-  const filePath = path.join(DIRS.observations(), `${week}.toon`);
-
-  let existing: { observations: Observation[] } = { observations: [] };
-  try {
-    existing = await readToonFile<{ observations: Observation[] }>(filePath, { observations: [] });
-  } catch {
-    // if corrupt, start fresh
-  }
-
-  const seen = new Set(existing.observations.map((o) => o.id));
-  for (const o of cleaned) {
-    if (!seen.has(o.id)) {
-      existing.observations.push(o);
-      seen.add(o.id);
-    }
-  }
-
-  await writeToonFile(filePath, existing);
-}
-
-/* ── Host entity helpers (inside the upsert / merge logic) ──────── */
-
-function newerOrBetter(incDate: string, curDate: string, incConf: number, curConf: number): boolean {
-  const inc = new Date(incDate).getTime();
-  const cur = new Date(curDate).getTime();
-  return inc > cur || (inc === cur && incConf > curConf);
-}
-
-function mergeServices(
-  existing: ServiceRow[],
-  incoming: ServiceRow[],
-): ServiceRow[] {
-  const map = new Map<string, ServiceRow>();
-  for (const s of existing) map.set(s.name, s);
-  for (const s of incoming) {
-    const key = s.name;
-    const cur = map.get(key);
-    if (!cur || newerOrBetter(s.observed_at, cur.observed_at, s.confidence, cur.confidence)) {
-      map.set(key, s);
-    }
-  }
-  return [...map.values()];
-}
-
-function mergePorts(existing: PortRow[], incoming: PortRow[]): PortRow[] {
-  const map = new Map<string, PortRow>();
-  for (const p of existing) map.set(`${p.proto}:${p.port}`, p);
-  for (const p of incoming) {
-    const key = `${p.proto}:${p.port}`;
-    const cur = map.get(key);
-    if (!cur || newerOrBetter(p.observed_at, cur.observed_at, p.confidence, cur.confidence)) {
-      map.set(key, p);
-    }
-  }
-  return [...map.values()];
-}
-
-function mergeFacts(existing: FactRow[], incoming: FactRow[]): FactRow[] {
-  const map = new Map<string, FactRow>();
-  for (const f of existing) map.set(f.key, f);
-  for (const f of incoming) {
-    const cur = map.get(f.key);
-    if (!cur || newerOrBetter(f.observed_at, cur.observed_at, f.confidence, cur.confidence)) {
-      map.set(f.key, f);
-    }
-  }
-  return [...map.values()];
-}
-
-function mergeRisks(existing: RiskRow[], incoming: RiskRow[]): RiskRow[] {
-  const map = new Map<string, RiskRow>();
-  for (const r of existing) map.set(r.id, r);
-  for (const r of incoming) {
-    const cur = map.get(r.id);
-    if (!cur || newerOrBetter(r.observed_at, cur.observed_at, r.confidence, cur.confidence)) {
-      map.set(r.id, r);
-    }
-  }
-  return [...map.values()];
-}
-
-function mergeRelations(
-  existing: RelationRow[],
-  incoming: RelationRow[],
-): RelationRow[] {
-  const map = new Map<string, RelationRow>();
-  for (const r of existing) map.set(`${r.from}|${r.relation}|${r.to}`, r);
-  for (const r of incoming) {
-    const key = `${r.from}|${r.relation}|${r.to}`;
-    const cur = map.get(key);
-    if (!cur || newerOrBetter(r.observed_at, cur.observed_at, r.confidence, cur.confidence)) {
-      map.set(key, r);
-    }
-  }
-  return [...map.values()];
-}
-
-function obsToService(o: Observation): ServiceRow | null {
-  if (!o.key.startsWith("service.")) return null;
-  return {
-    name: o.key.replace("service.", ""),
-    status: String(o.value),
-    enabled: "unknown",
-    port: "",
-    source: o.source,
-    observed_at: o.observed_at,
-    confidence: o.confidence,
-    ttl_days: o.ttl_days,
-  };
-}
-
-function obsToPort(o: Observation): PortRow | null {
-  if (!o.key.startsWith("port.")) return null;
-  const parts = o.key.split(".");
-  const proto = parts[1] || "tcp";
-  const port = parts[2] || String(o.value);
-  return {
-    proto,
-    port,
-    process: "",
-    bind: "",
-    state: String(o.value),
-    source: o.source,
-    observed_at: o.observed_at,
-    confidence: o.confidence,
-    ttl_days: o.ttl_days,
-  };
-}
-
-function obsToFact(o: Observation): FactRow {
-  return {
-    key: o.key,
-    value: o.value,
-    source: o.source,
-    observed_at: o.observed_at,
-    confidence: o.confidence,
-    ttl_days: o.ttl_days,
-  };
-}
-
-function obsToRisk(o: Observation): RiskRow | null {
-  if (!o.key.startsWith("risk.")) return null;
-  return {
-    id: o.key.replace("risk.", ""),
-    severity: "warning",
-    summary: String(o.value),
-    status: "open",
-    source: o.source,
-    observed_at: o.observed_at,
-    confidence: o.confidence,
-    ttl_days: o.ttl_days,
-  };
-}
-
-/* ── Role derivation ────────────────────────────────────────────── */
-
-const SERVICE_ROLE_MAP: Record<string, string> = {
-  nginx: "reverse-proxy",
-  apache2: "reverse-proxy",
-  httpd: "reverse-proxy",
-  caddy: "reverse-proxy",
-  traefik: "reverse-proxy",
-  haproxy: "reverse-proxy",
-  docker: "container-host",
-  containerd: "container-host",
-  kubelet: "kubernetes-node",
-  kubectl: "kubernetes-node",
-  postgresql: "database-host",
-  mysqld: "database-host",
-  mariadb: "database-host",
-  mongod: "database-host",
-  redis: "cache-host",
-  "redis-server": "cache-host",
-  memcached: "cache-host",
-  jenkins: "ci-cd",
-  prometheus: "monitoring",
-  node_exporter: "monitoring",
-  grafana: "monitoring",
-  influxdb: "monitoring",
-  telegraf: "monitoring",
-};
-
-function deriveRoles(services: ServiceRow[], existingRoles: string[]): string[] {
-  if (existingRoles.length > 0) return existingRoles;
-  const derived = new Set<string>();
-  for (const s of services) {
-    const role = SERVICE_ROLE_MAP[s.name];
-    if (role) derived.add(role);
-  }
-  if (derived.size === 0) return [];
-  // If hosting apps + database, call it "app-host" instead of the individual roles
-  const hasDb = derived.has("database-host") || derived.has("cache-host");
-  const hasProxy = derived.has("reverse-proxy");
-  const hasContainers = derived.has("container-host") || derived.has("kubernetes-node");
-  if (hasProxy && hasContainers && hasDb) return ["app-host"];
-  return [...derived].sort();
-}
-
-/* ── upsertHostProfile ───────────────────────────────────────────── */
-
-export async function upsertHostProfile(
-  host: string,
-  observations: Observation[],
-): Promise<HostProfile> {
-  const safeHost = sanitizeEntityId(host);
-  const filePath = path.join(DIRS.hosts(), `${safeHost}.toon`);
-
-  let profile: HostProfile = {
-    schema: "sysadmin.host-profile.v1",
-    entity: `host:${host}`,
-    host,
-    last_seen: nowIso(),
-    roles: [],
-    services: [],
-    ports: [],
-    facts: [],
-    known_risks: [],
-    relations: [],
-  };
-
-  try {
-    profile = await readToonFile<HostProfile>(filePath, profile);
-  } catch (err: any) {
-    return `ERROR: ${err.message}` as any;
-  }
-
-  profile.last_seen = nowIso();
-
-  const newServices: ServiceRow[] = [];
-  const newPorts: PortRow[] = [];
-  const newFacts: FactRow[] = [];
-  const newRisks: RiskRow[] = [];
-
-  for (const o of observations) {
-    const svc = obsToService(o);
-    if (svc) newServices.push(svc);
-    const port = obsToPort(o);
-    if (port) newPorts.push(port);
-    newFacts.push(obsToFact(o));
-    const risk = obsToRisk(o);
-    if (risk) newRisks.push(risk);
-  }
-
-  profile.services = mergeServices(profile.services, newServices);
-  profile.ports = mergePorts(profile.ports, newPorts);
-  profile.facts = mergeFacts(profile.facts, newFacts);
-  profile.known_risks = mergeRisks(profile.known_risks, newRisks);
-  profile.roles = deriveRoles(profile.services, profile.roles);
-
-  await writeToonFile(filePath, profile);
-  return profile;
-}
-
-/* ── Health assessment ───────────────────────────────────────────── */
-
-export function assessHealth(profile: HostProfile): {
-  health: string;
-  role: string;
-  reason: string;
-} {
-  const openCritical = profile.known_risks.filter(
-    (r) => r.status === "open" && r.severity === "critical",
-  );
-  const openWarnings = profile.known_risks.filter(
-    (r) => r.status === "open" && r.severity === "warning",
-  );
-
-  const role = (profile.roles?.length || 0) > 0
-    ? profile.roles.join(" + ")
-    : "unknown";
-
-  if (openCritical.length > 0) {
-    return {
-      health: "critical",
-      role,
-      reason: openCritical.map((r) => r.summary).join("; "),
-    };
-  }
-  if (openWarnings.length > 0) {
-    return {
-      health: "warning",
-      role,
-      reason: openWarnings.map((r) => r.summary).join("; "),
-    };
-  }
-  return { health: "ok", role, reason: "no open risks" };
-}
-
-/* ── Stale facts ─────────────────────────────────────────────────── */
-
-export function detectStaleFacts(profile: HostProfile): StaleFactView[] {
-  const now = new Date();
-  return profile.facts.filter((f) => {
-    const obs = new Date(f.observed_at);
-    const ms = now.getTime() - obs.getTime();
-    const days = ms / 86400000;
-    return days > f.ttl_days;
-  }).map((f) => ({
-    key: f.key,
-    value: f.value,
-    observed_at: f.observed_at,
-    ttl_days: f.ttl_days,
-    expired_since: nowIso(),
-  }));
-}
-
-/* ── Conflicts ───────────────────────────────────────────────────── */
-
-export function detectConflicts(profile: HostProfile): Conflict[] {
-  const conflicts: Conflict[] = [];
-
-  const svcPortMap = new Map<string, ServiceRow>();
-  for (const s of profile.services) {
-    if (s.port) svcPortMap.set(s.port, s);
-  }
-
-  for (const p of profile.ports) {
-    const svc = svcPortMap.get(p.port);
-    if (svc && p.state !== "listening") {
-      conflicts.push({
+  for (const s of p.services.filter((x) => x.port)) {
+    const port = p.ports.find((x) => x.port === s.port);
+    if (!port || !port.state) continue;
+    if (up(s) !== (port.state === "listening")) {
+      out.push({
         type: "service_port_mismatch",
         severity: "warning",
-        description: `service ${svc.name} is "${svc.status}" on port ${p.port} but port state is "${p.state}"`,
-        entity: profile.entity,
-        sources: [svc.source, p.source],
+        description: `servicio ${s.name} "${s.status}" pero el puerto ${s.port} figura "${port.state}"`,
       });
     }
   }
 
-  const resolvedIds = new Set(
-    profile.known_risks
-      .filter((r) => r.status === "resolved")
-      .map((r) => r.id),
-  );
-
-  for (const r of profile.known_risks) {
-    if (r.status === "open" || r.status === "mitigated") continue;
-    for (const f of profile.facts) {
-      if (f.key === `risk.resolved.${r.id}` && resolvedIds.has(r.id)) {
-        conflicts.push({
-          type: "risk_already_resolved",
-          severity: "info",
-          description: `risk "${r.id}" is still open but fact indicates resolution`,
-          entity: profile.entity,
-          sources: [r.source, f.source],
-        });
-      }
+  for (const r of p.known_risks.filter((x) => x.status === "open")) {
+    if (/\b(resuelto|resolved|mitigado)\b/i.test(r.summary)) {
+      out.push({ type: "risk_status_mismatch", severity: "info", description: `riesgo ${r.id} está open pero su texto dice que se resolvió o mitigó` });
+    }
+    if (Date.parse(r.observed_at) + r.ttl_days * 86_400_000 < now) {
+      out.push({ type: "risk_not_revalidated", severity: "info", description: `riesgo ${r.id} (${r.severity}) sigue open y venció su TTL: revalidar` });
     }
   }
-
-  return conflicts;
+  return out;
 }
 
-/* ── Context generation ──────────────────────────────────────────── */
+/* ── Vista de contexto ──────────────────────────────────────────── */
 
-export async function renderHostContext(host: string): Promise<void> {
-  const safeHost = sanitizeEntityId(host);
-  const profilePath = path.join(DIRS.hosts(), `${safeHost}.toon`);
-  const viewPath = path.join(DIRS.views(), `${safeHost}.toon`);
+const TOOL_FOR: [RegExp, string][] = [
+  [/^(nginx|apache2|httpd|caddy|traefik|haproxy)$/, "proxy-debug"],
+  [/^(docker|containerd)$/, "docker-debug"],
+  [/^(kube|k3s)/, "k8s-debug"],
+];
 
-  let profile: HostProfile;
-  try {
-    profile = await readToonFile<HostProfile>(profilePath, null!);
-  } catch {
-    return;
-  }
-  if (!profile) return;
-
-  const health = assessHealth(profile);
-  const stale = detectStaleFacts(profile);
-
-  const ctx: HostContext = {
+export function buildContext(p: HostProfile) {
+  const stale = detectStale(p);
+  const expired = new Set(stale.map((s) => s.key));
+  const summary = assessHealth(p);
+  const next = TOOL_FOR.filter(([re]) => p.services.some((s) => re.test(s.name))).map(([, t]) => t);
+  if (summary.health !== "ok" || next.length === 0) next.unshift("debug");
+  return {
     schema: "sysadmin.host-context.v1",
-    entity: `host:${host}`,
+    entity: p.entity,
+    ...(p.hostname ? { hostname: p.hostname } : {}),
     generated_at: nowIso(),
-    summary: health,
-    current_services: profile.services.map((s) => ({
-      name: s.name,
-      status: s.status,
-      port: s.port || "",
-      last_seen: s.observed_at,
-    })),
-    current_ports: profile.ports.map((p) => ({
-      proto: p.proto,
-      port: p.port,
-      process: p.process,
-      state: p.state,
-      last_seen: p.observed_at,
-    })),
-    open_risks: profile.known_risks
-      .filter((r) => r.status === "open")
-      .map((r) => ({
-        id: r.id,
-        severity: r.severity,
-        summary: r.summary,
-        last_seen: r.observed_at,
-      })),
-    relations: profile.relations.map((r) => ({
-      from: r.from,
-      relation: r.relation,
-      to: r.to,
-      observed_at: r.observed_at,
-    })),
+    summary,
+    current_services: p.services.map((s) => ({ name: s.name, status: s.status, port: s.port, last_seen: s.observed_at })),
+    current_ports: p.ports.map((x) => ({ proto: x.proto, port: x.port, process: x.process ?? "", state: x.state, last_seen: x.observed_at })),
+    known_facts: p.facts.filter((f) => !expired.has(f.key)).map((f) => ({ key: f.key, value: f.value })),
+    open_risks: p.known_risks
+      .filter((r) => r.status !== "resolved")
+      .map((r) => ({ id: r.id, severity: r.severity, status: r.status, summary: r.summary, last_seen: r.observed_at })),
+    relations: p.relations.map((r) => ({ from: r.from, relation: r.relation, to: r.to })),
     stale_facts: stale,
-    recommended_next_tools: recommendTools(health.health, stale, profile),
+    recommended_next_tools: next,
   };
-
-  await writeToonFile(viewPath, ctx);
 }
 
-function recommendTools(
-  health: string,
-  stale: StaleFactView[],
-  profile: HostProfile,
-): string[] {
-  const tools: string[] = [];
-    if (health === "critical" || health === "warning") {
-    tools.push("debug");
-  }
-  if (stale.length > 0) tools.push("recon");
-  if (profile.services.length > 0) tools.push("proxy-debug", "docker-debug");
-  if (tools.length === 0) tools.push("debug");
-  return [...new Set(tools)];
-}
+/* ── Observaciones ──────────────────────────────────────────────── */
 
-/* ── getHostContext ──────────────────────────────────────────────── */
+/** Métricas que cambian todo el tiempo: nunca valen más de un día, aunque se pida un ttl mayor. */
+const USAGE = /usage|used|percent|load|free|available|uptime/;
 
-export async function getHostTextContext(host: string): Promise<string> {
-  const safeHost = sanitizeEntityId(host);
-  const viewPath = path.join(DIRS.views(), `${safeHost}.toon`);
-  const hostPath = path.join(DIRS.hosts(), `${safeHost}.toon`);
+/** TTL por defecto en días, según la key. */
+const TTL_RULES: [RegExp, number][] = [
+  [USAGE, 1],
+  [/^(hardware|cpu|host)\.|^memory\.total/, 90],
+  [/^(os|ssh|proxy|docker\.version|k8s\.version)\b/, 30],
+  [/^(security|patch|risk)\./, 7],
+  [/^(service|port)\./, 3],
+];
 
-  let content = "";
+export const defaultTtl = (key: string) => TTL_RULES.find(([re]) => re.test(key))?.[1] ?? 7;
 
-  if (existsSync(viewPath)) {
-    content = await readFile(viewPath, "utf-8");
-  } else if (existsSync(hostPath)) {
-    await renderHostContext(host);
-    if (existsSync(viewPath)) {
-      content = await readFile(viewPath, "utf-8");
+const MAX_EVIDENCE = 5_000;
+
+/** Valida y completa. Solo key, value y source son obligatorios. */
+export function prepareObservations(input: unknown, host: string): ObservationInput[] {
+  let list = input;
+  if (typeof list === "string") {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      throw new InputError("observations debe ser un array");
     }
   }
+  if (!Array.isArray(list) || list.length === 0) throw new InputError("observations debe ser un array no vacío");
 
-  if (!content) {
-    return (
-      `# Auto-generated minimal context\n` +
-      `schema: sysadmin.host-context.v1\n` +
-      `entity: host:${host}\n` +
-      `generated_at: ${nowIso()}\n` +
-      `\n` +
-      `summary:\n` +
-      `  health: unknown\n` +
-      `  role: unknown\n` +
-      `  reason: no memory for this host\n`
+  return list.map((o: any, i): ObservationInput => {
+    const bad = (msg: string) => new InputError(`observación #${i} (${o?.key ?? "sin key"}): ${msg}`);
+    if (typeof o?.key !== "string" || !o.key.trim()) throw bad("falta key");
+    if (!["string", "number", "boolean"].includes(typeof o.value)) throw bad("value debe ser string, number o boolean");
+    if (typeof o.source !== "string" || !o.source.trim()) throw bad("falta source");
+    if (/^(incident|change)\./.test(o.key)) throw bad("usá memory-log-incident o memory-log-change");
+
+    const observed_at = o.observed_at ?? nowIso();
+    if (Number.isNaN(Date.parse(observed_at))) throw bad(`observed_at no es ISO 8601: ${observed_at}`);
+    const confidence = o.confidence ?? 0.9;
+    if (typeof confidence !== "number" || !(confidence >= 0 && confidence <= 1)) throw bad("confidence debe estar entre 0 y 1");
+    const asked = o.ttl_days ?? defaultTtl(o.key);
+    if (typeof asked !== "number" || !(asked >= 0)) throw bad("ttl_days debe ser un número >= 0");
+    const ttl_days = USAGE.test(o.key) && !o.key.startsWith("risk.") ? Math.min(asked, 1) : asked;
+    if (o.severity !== undefined && !SEVERITIES.includes(o.severity)) throw bad(`severity: ${SEVERITIES.join(", ")}`);
+    if (o.status !== undefined && !RISK_STATUS.includes(o.status)) throw bad(`status: ${RISK_STATUS.join(", ")}`);
+
+    const entity = String(o.entity ?? `host:${host}`);
+    const value = typeof o.value === "string" ? redactSecrets(o.value) : o.value;
+    const hash = createHash("sha256").update([entity, o.key, value, observed_at].join("|")).digest("hex").slice(0, 10);
+    return {
+      id: String(o.id ?? `obs-${sanitizeEntityId(host)}-${hash}`),
+      entity,
+      key: o.key.trim(),
+      value,
+      source: o.source,
+      observed_at,
+      confidence,
+      ttl_days,
+      evidence: redactSecrets(String(o.evidence ?? "")).slice(0, MAX_EVIDENCE),
+      ...(o.severity ? { severity: o.severity } : {}),
+      ...(o.status ? { status: o.status } : {}),
+      ...(o.port !== undefined ? { port: String(o.port) } : {}),
+    };
+  });
+}
+
+const toRow = ({ id, entity, key, value, source, observed_at, confidence, ttl_days, evidence }: Observation): Observation =>
+  ({ id, entity, key, value, source, observed_at, confidence, ttl_days, evidence: evidence ?? "" });
+
+/** Agrega a la semana actual. Si el archivo está corrupto falla: nunca lo pisa. */
+export async function appendObservations(observations: Observation[]): Promise<number> {
+  const file = path.join(memoryPaths.observations(), `${obsWeekKey()}.toon`);
+  return withLock(file, async () => {
+    const existing = (await readToon<{ observations: Observation[] }>(file))?.observations ?? [];
+    const seen = new Set(existing.map((o) => o.id));
+    const fresh = observations.filter((o) => !seen.has(o.id));
+    if (fresh.length) await writeToon(file, { observations: [...existing, ...fresh].map(toRow) });
+    return fresh.length;
+  });
+}
+
+export async function writeObservations(host: string, input: unknown): Promise<HostProfile> {
+  const id = await resolveHostId(host);
+  const observations = prepareObservations(input, id);
+  await loadProfile(id); // si el perfil es ilegible, falla antes de escribir nada
+  await appendObservations(observations);
+  const own = observations.filter((o) => sanitizeEntityId(o.entity) === id);
+  return (await updateProfile(id, (p) => applyObservations(p, own)))!;
+}
+
+/** Reaplica las observaciones de todas las semanas y, si se pide, poda lo muy viejo. */
+export async function compactHost(host: string, prune = false): Promise<string> {
+  const id = await resolveHostId(host);
+  if (!(await loadProfile(id))) return `No hay perfil para ${host}. Corré recon primero.`;
+  const files = existsSync(memoryPaths.observations())
+    ? (await readdir(memoryPaths.observations())).filter((f) => f.endsWith(".toon")).sort()
+    : [];
+  const own: Observation[] = [];
+  const skipped: string[] = [];
+  for (const f of files) {
+    try {
+      const data = await readToon<{ observations: Observation[] }>(path.join(memoryPaths.observations(), f));
+      own.push(...(data?.observations ?? []).filter((o) => sanitizeEntityId(o.entity) === id));
+    } catch {
+      skipped.push(f);
+    }
+  }
+  const cutoff = Date.now() - 90 * 86_400_000;
+  const removed: string[] = [];
+  const p = (await updateProfile(id, (profile) => {
+    // Las observaciones de riesgo no guardan severidad ni estado: reaplicarlas reabriría riesgos cerrados.
+    applyObservations(profile, own.filter((o) => !o.key.startsWith("risk.")));
+    if (!prune) return;
+    const old = new Set(detectStale(profile).filter((s) => Date.parse(s.expired_since) < cutoff).map((s) => s.key));
+    profile.facts = profile.facts.filter((f) => !old.has(f.key) || !removed.push(f.key));
+    profile.known_risks = profile.known_risks.filter(
+      (r) => r.status !== "resolved" || Date.parse(r.observed_at) >= cutoff || !removed.push(`risk.${r.id}`),
     );
-  }
-
-  // Append stale fact warning if any exist
-  try {
-    if (existsSync(hostPath)) {
-      const profile = await readToonFile<HostProfile>(hostPath, null!);
-      if (profile) {
-        const stale = detectStaleFacts(profile);
-        if (stale.length > 0) {
-          content += `\n# ⚠ Stale facts detected: ${stale.length}\n`;
-          for (const f of stale.slice(0, 5)) {
-            content += `#   ${f.key} = ${f.value} (TTL ${f.ttl_days}d, expired ${f.expired_since})\n`;
-          }
-          if (stale.length > 5) {
-            content += `#   ... and ${stale.length - 5} more. Run memory-stale host=${host} to see all.\n`;
-          }
-          content += `# Run recon or the relevant tool to refresh these facts.\n`;
-        }
-      }
-    }
-  } catch {
-    // stale check is a best-effort enhancement
-  }
-
-  return content;
-}
-
-/* ── Validation ──────────────────────────────────────────────────── */
-
-const REQUIRED_OBS_FIELDS = ["id", "key", "value", "source", "observed_at", "confidence", "ttl_days"];
-
-export function validateObservations(obs: any[], host: string): string | null {
-  if (!Array.isArray(obs) || obs.length === 0) {
-    return "ERROR: 'observations' must be a non-empty array";
-  }
-
-  for (let i = 0; i < obs.length; i++) {
-    const o = obs[i];
-    const missing = REQUIRED_OBS_FIELDS.filter((f) => o[f] === undefined || o[f] === null);
-    if (missing.length > 0) {
-      return `ERROR: observation #${i} (id='${o.id || "?"}') missing required fields: ${missing.join(", ")}`;
-    }
-    if (typeof o.confidence !== "number" || o.confidence < 0 || o.confidence > 1) {
-      return `ERROR: observation #${i} confidence must be a number between 0 and 1, got ${o.confidence}`;
-    }
-    if (typeof o.ttl_days !== "number" || o.ttl_days < 0) {
-      return `ERROR: observation #${i} ttl_days must be a non-negative number, got ${o.ttl_days}`;
-    }
-  }
-
-  for (const o of obs) {
-    if (!o.entity) o.entity = `host:${host}`;
-  }
-
-  return null;
-}
-
-/* ── Formatters ─────────────────────────────────────────────────── */
-
-export async function staleHostFacts(host: string): Promise<string> {
-  const safeHost = sanitizeEntityId(host);
-  const profilePath = path.join(DIRS.hosts(), `${safeHost}.toon`);
-  if (!existsSync(profilePath)) {
-    return `No profile found for ${host}. Run write-observation first.`;
-  }
-  const profile = await readToonFile<HostProfile>(profilePath, null!);
-  if (!profile) return `Cannot read profile for ${host}.`;
-  const stale = detectStaleFacts(profile);
-  if (stale.length === 0) return `No stale facts for ${host}.`;
-  const lines = stale.map(
-    (f) => `  ${f.key} = ${f.value} (observed ${f.observed_at}, TTL ${f.ttl_days}d, expired)`,
-  );
-  return `Stale facts for ${host} (${stale.length}):\n${lines.join("\n")}`;
-}
-
-export async function conflictsHost(host: string): Promise<string> {
-  const safeHost = sanitizeEntityId(host);
-  const profilePath = path.join(DIRS.hosts(), `${safeHost}.toon`);
-  if (!existsSync(profilePath)) {
-    return `No profile found for ${host}. Run write-observation first.`;
-  }
-  const profile = await readToonFile<HostProfile>(profilePath, null!);
-  if (!profile) return `Cannot read profile for ${host}.`;
-  const conflicts = detectConflicts(profile);
-  if (conflicts.length === 0) return `No conflicts detected for ${host}.`;
-  const lines = conflicts.map(
-    (c) => `  [${c.severity}] ${c.description} (sources: ${c.sources.join(", ")})`,
-  );
-  return `Conflicts for ${host} (${conflicts.length}):\n${lines.join("\n")}`;
-}
-
-/* ── Redundancy detection ────────────────────────────────────────── */
-
-export function hasRedundantObservations(profile: HostProfile, observations: Observation[]): boolean {
-  if (observations.length === 0) return false;
-  let redundant = 0;
-  for (const o of observations) {
-    const existing = profile.facts.find((f) => f.key === o.key && f.value === o.value);
-    if (existing) redundant++;
-  }
-  return redundant > observations.length / 2;
-}
-
-/* ── Exports for external integration ────────────────────────────── */
-
-export const memoryPaths = DIRS;
-
-export async function compactHostFromObservations(host: string): Promise<string> {
-  const safeHost = sanitizeEntityId(host);
-  const week = obsWeekKey();
-  const obsPath = path.join(DIRS.observations(), `${week}.toon`);
-
-  const obsFile = await readToonFile<{ observations: Observation[] }>(obsPath, { observations: [] });
-  const hostObs = obsFile.observations.filter(
-    (o) => o.entity === host || o.entity === `host:${host}`,
-  );
-
-  if (hostObs.length === 0) return `No observations found for ${host} this week.`;
-
-  const profile = await upsertHostProfile(host, hostObs);
-  const health = assessHealth(profile);
-  const stale = detectStaleFacts(profile);
-  const conflicts = detectConflicts(profile);
-
-  let output = `Compact host ${host}: ${profile.services.length} services, ${profile.ports.length} ports, ${profile.facts.length} facts, ${profile.known_risks.length} risks\n`;
-  output += `Health: ${health.health} | ${health.reason}\n`;
-  if (stale.length > 0) output += `Stale facts: ${stale.length}\n`;
-  if (conflicts.length > 0) output += `Conflicts: ${conflicts.length}\n`;
-  return output;
+  }))!;
+  return [
+    `${p.host}: ${own.length} observaciones reaplicadas de ${files.length - skipped.length} semanas.`,
+    `${p.services.length} servicios, ${p.ports.length} puertos, ${p.facts.length} facts, ${p.known_risks.length} riesgos.`,
+    ...(removed.length ? [`Podados (${removed.length}): ${removed.join(", ")}`] : []),
+    ...(skipped.length ? [`⚠ Semanas ilegibles, no incluidas: ${skipped.join(", ")}`] : []),
+  ].join("\n");
 }

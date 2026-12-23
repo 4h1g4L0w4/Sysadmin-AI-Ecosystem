@@ -1,9 +1,10 @@
-import { execFileSync } from "child_process";
-import path from "path";
+import { spawn } from "child_process";
 import fs from "fs";
+import os from "os";
+import path from "path";
+import { redactSecrets } from "./_redact";
 import { projectRoot } from "./_root";
-
-const KNOWN_HOSTS_FILE = ".ssh_known_hosts";
+import { InputError, int, safeParam, safePort, str, type ToolContext } from "./_tool";
 
 export interface SshOptions {
   host: string;
@@ -13,89 +14,227 @@ export interface SshOptions {
   proxyJump?: string;
 }
 
-export function resolveSshKey(baseDir?: string): string | undefined {
-  const candidates = [
-    baseDir,
-    process.env.OPENCODE_DIRECTORY,
-    process.cwd(),
-  ].filter(Boolean) as string[];
-
-  for (const dir of candidates) {
-    const keyDir = path.join(dir, "ssh-keys");
-    if (!fs.existsSync(keyDir)) continue;
-    const entries = fs.readdirSync(keyDir);
-    const key = entries.find((f) => !f.endsWith(".pub") && !f.startsWith("."));
-    if (key) return path.join(keyDir, key);
-  }
-  return undefined;
+export interface SshResult {
+  /** Se conectó y el script remoto llegó al final. */
+  ok: boolean;
+  /** Se conectó, aunque la salida pueda estar incompleta. */
+  connected: boolean;
+  timedOut: boolean;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
 }
 
-function sshCliArgs(options: SshOptions): string[] {
-  const root = projectRoot();
-  const knownHostsPath = path.join(root, KNOWN_HOSTS_FILE);
-  try { fs.mkdirSync(path.dirname(knownHostsPath), { recursive: true }); } catch {}
-  const args: string[] = [
+/** Parámetros SSH comunes a todas las tools de diagnóstico. */
+export const sshProps = {
+  host: str("Hostname, IP o alias de ~/.ssh/config del servidor"),
+  port: int("Puerto SSH. Omitir para usar ~/.ssh/config o 22"),
+  username: str("Usuario SSH. Omitir para usar ~/.ssh/config"),
+  identityFile: str("Ruta a la clave privada. Omitir para usar ssh-keys/, ~/.ssh/config o el agente"),
+  proxyJump: str("Bastión SSH, ej. 'user@bastion:22'"),
+};
+
+export function sshOptions(input: any): SshOptions {
+  return {
+    host: safeParam(input.host, "host"),
+    port: input.port === undefined ? undefined : safePort(input.port, "port"),
+    username: input.username ? safeParam(input.username, "username", /^[a-zA-Z0-9_][\w.@\\-]*$/) : undefined,
+    identityFile: input.identityFile || resolveSshKey(input.host),
+    proxyJump: input.proxyJump
+      ? safeParam(input.proxyJump, "proxyJump", /^[a-zA-Z0-9_][\w@.:,\-]*$/)
+      : undefined,
+  };
+}
+
+/**
+ * Clave en ssh-keys/: la que se llama como el host o, si hay una sola, esa.
+ * Con varias y ninguna coincidente no adivina: deja decidir a ~/.ssh/config y al agente.
+ */
+export function resolveSshKey(host: string, root = projectRoot()): string | undefined {
+  const dir = path.join(root, "ssh-keys");
+  if (!fs.existsSync(dir)) return undefined;
+  const keys = fs.readdirSync(dir).filter((f) => !f.endsWith(".pub") && !f.startsWith("."));
+  const key = keys.find((f) => f === host) ?? (keys.length === 1 ? keys[0] : undefined);
+  return key && path.join(dir, key);
+}
+
+export function sshCliArgs(o: SshOptions, root = projectRoot()): string[] {
+  const known = [path.join(root, ".ssh_known_hosts"), path.join(os.homedir(), ".ssh", "known_hosts")];
+  const args = [
     "-o", "LogLevel=ERROR",
     "-o", "StrictHostKeyChecking=accept-new",
-    "-o", `UserKnownHostsFile=${knownHostsPath}`,
+    "-o", "UserKnownHostsFile=" + known.map((p) => `"${p}"`).join(" "),
     "-o", "ConnectTimeout=15",
+    "-o", "ServerAliveInterval=15",
     "-o", "BatchMode=yes",
   ];
-  if (options.port) args.push("-p", String(options.port));
-  if (options.username) args.push("-l", options.username);
-  if (options.identityFile) args.push("-i", options.identityFile);
-  if (options.proxyJump) args.push("-J", options.proxyJump);
+  if (o.port) args.push("-p", String(o.port));
+  if (o.username) args.push("-l", o.username);
+  if (o.identityFile) args.push("-i", o.identityFile);
+  if (o.proxyJump) args.push("-J", o.proxyJump);
   return args;
 }
 
-function auditLog(options: SshOptions, commands: string[]): void {
+const BEGIN = "__SYSADMIN_BEGIN__";
+const END = "__SYSADMIN_END__";
+const MAX_OUTPUT = 20 * 1024 * 1024;
+
+/**
+ * Las marcas distinguen "no conectó", "conectó pero se cortó" y "terminó". LC_ALL=C evita que
+ * los parsers fallen en servidores en español; PATH suma sbin para usuarios sin root.
+ */
+export function wrapScript(script: string): string {
+  const body = [
+    // Partidas con comillas: si no, `ps` mostraría la marca de fin dentro de la propia salida.
+    `echo ${BEGIN.replace("_S", '_""S')}`,
+    `export LC_ALL=C PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"`,
+    script,
+    `echo ${END.replace("_S", '_""S')}`,
+  ].join("\n");
+  return `sh -c '${body.replace(/'/g, `'\\''`)}'`;
+}
+
+export function parseResult(raw: string, stderr: string, exitCode: number | null, timedOut: boolean): SshResult {
+  const begin = raw.indexOf(BEGIN);
+  const connected = begin !== -1;
+  let stdout = connected ? raw.slice(begin + BEGIN.length).replace(/^\r?\n/, "") : "";
+  const end = stdout.lastIndexOf(END);
+  if (end !== -1) stdout = stdout.slice(0, end);
+  return {
+    ok: connected && end !== -1,
+    connected,
+    timedOut,
+    exitCode,
+    stdout: redactSecrets(stdout).trimEnd(),
+    stderr: redactSecrets(stderr).trim(),
+  };
+}
+
+function auditLog(o: SshOptions, label: string): void {
   try {
-    const root = projectRoot();
-    const logDir = path.join(root, "memoria", "events", "audit");
-    fs.mkdirSync(logDir, { recursive: true });
-    const timestamp = new Date().toISOString();
-    const user = options.username || "root";
-    const cmdSummary = commands.length > 5
-      ? `${commands.length} commands`
-      : commands.join("; ").slice(0, 200);
-    const line = `[${timestamp}] ${user}@${options.host}${options.proxyJump ? ` (via ${options.proxyJump})` : ""} — ${cmdSummary}\n`;
-    fs.appendFileSync(path.join(logDir, "ssh.log"), line, "utf-8");
+    const dir = path.join(projectRoot(), "memoria", "events", "audit");
+    fs.mkdirSync(dir, { recursive: true });
+    const via = o.proxyJump ? ` (via ${o.proxyJump})` : "";
+    fs.appendFileSync(
+      path.join(dir, "ssh.log"),
+      `[${new Date().toISOString()}] ${o.username ?? "(ssh-config)"}@${o.host}${via} — ${label}\n`,
+    );
   } catch {
-    // audit logging is best-effort
+    // la auditoría es best-effort: no debe impedir un diagnóstico
   }
 }
 
-const SAFE_PARAM = /^[a-zA-Z0-9_@.\-:]+$/;
-
-export function sanitizeParam(value: string, name: string, pattern?: RegExp): string {
-  if (typeof value !== "string" || value.length === 0) {
-    return `ERROR: invalid ${name} '${value}'`;
-  }
-  const safe = pattern || SAFE_PARAM;
-  if (!safe.test(value)) {
-    return `ERROR: invalid ${name} '${value}'`;
-  }
-  return value;
-}
-
-export function sshExec(options: SshOptions, commands: string[], timeout = 60_000): string {
-  const hostCheck = sanitizeParam(options.host, "host");
-  if (hostCheck.startsWith("ERROR:")) return hostCheck;
-  const args = [...sshCliArgs(options), "--", options.host, commands.join("\n")];
-  auditLog(options, commands);
-  try {
-    const result = execFileSync("ssh", args, {
-      timeout,
-      encoding: "utf-8",
-      maxBuffer: 50 * 1024 * 1024,
+export function sshExec(
+  o: SshOptions,
+  script: string,
+  { label, timeoutMs = 60_000, signal }: { label: string; timeoutMs?: number } & ToolContext,
+): Promise<SshResult> {
+  auditLog(o, label);
+  return new Promise((resolve) => {
+    let out = "";
+    let err = "";
+    let timedOut = false;
+    const child = spawn("ssh", [...sshCliArgs(o), "--", o.host, wrapScript(script)], {
       stdio: ["ignore", "pipe", "pipe"],
     });
-    return result;
-  } catch (e: any) {
-    let msg = "";
-    if (e.stdout) msg += e.stdout;
-    if (e.stderr) msg += (msg ? "\n" : "") + `STDERR: ${e.stderr}`;
-    if (!msg) msg = `SSH_ERROR: ${e.message}`;
-    return msg;
-  }
+    const kill = () => child.kill("SIGTERM");
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeoutMs);
+    signal?.addEventListener("abort", kill, { once: true });
+    if (signal?.aborted) kill();
+    const done = (code: number | null) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", kill);
+      resolve(parseResult(out, err, code, timedOut));
+    };
+    child.stdout.setEncoding("utf-8").on("data", (d) => {
+      if (out.length < MAX_OUTPUT) out += d;
+    });
+    child.stderr.setEncoding("utf-8").on("data", (d) => {
+      if (err.length < 64_000) err += d;
+    });
+    child.on("error", (e) => {
+      err += e.message;
+      done(null);
+    });
+    child.on("close", done);
+  });
 }
+
+/** SSH_ERROR con la causa, para que el agente pregunte en vez de reintentar. */
+export function sshError(o: SshOptions, r: SshResult): string {
+  const e = r.stderr;
+  const cause = r.timedOut || /timed out/i.test(e) ? "timeout"
+    : /Permission denied|Too many authentication/i.test(e) ? "autenticación"
+    : /REMOTE HOST IDENTIFICATION|Host key verification/i.test(e) ? "la clave del host cambió o no es confiable"
+    : /Could not resolve/i.test(e) ? "DNS"
+    : /refused/i.test(e) ? "conexión rechazada"
+    : /No route|unreachable/i.test(e) ? "sin ruta al host"
+    : "conexión";
+  return `SSH_ERROR (${cause}) ${o.host}${o.port ? ":" + o.port : ""}\n${e || "ssh no devolvió detalle"}`;
+}
+
+export class SshFailure extends Error {}
+
+/**
+ * Ejecuta y devuelve la salida. Si no conectó lanza SshFailure, así ninguna tool puede
+ * interpretar un fallo de conexión como "todo en orden".
+ */
+export async function runRemote(
+  input: any,
+  script: string,
+  opts: { label: string; timeoutMs?: number } & ToolContext,
+): Promise<{ stdout: string; incomplete: string }> {
+  const o = sshOptions(input);
+  const r = await sshExec(o, script, opts);
+  if (!r.connected) throw new SshFailure(sshError(o, r));
+  const why = r.timedOut ? `timeout de ${(opts.timeoutMs ?? 60_000) / 1000}s` : "se cortó la conexión";
+  return {
+    stdout: r.stdout,
+    incomplete: r.ok ? "" : `⚠ SALIDA INCOMPLETA: ${why}. Lo que falta no significa "sin problemas".`,
+  };
+}
+
+const MAX_TEXT = 60_000;
+
+/** Para tools que devuelven la salida tal cual. */
+export async function runReport(
+  input: any,
+  script: string,
+  opts: { label: string; timeoutMs?: number } & ToolContext,
+): Promise<string> {
+  const { stdout, incomplete } = await runRemote(input, script, opts);
+  const text = stdout.length > MAX_TEXT
+    ? `${stdout.slice(0, MAX_TEXT * 0.7)}\n\n[... ${stdout.length - MAX_TEXT} caracteres omitidos ...]\n\n${stdout.slice(-MAX_TEXT * 0.3)}`
+    : stdout;
+  return incomplete ? `${incomplete}\n\n${text}\n\n${incomplete}` : text;
+}
+
+/** Sección de reporte. Conserva stderr: "permission denied" también es diagnóstico. */
+export function sec(title: string, ...cmds: string[]): string {
+  return `echo "====== ${title} ======"\n{\n${cmds.join("\n")}\n} 2>&1`;
+}
+
+/** Ejecuta cmd solo si el binario existe. */
+export function ifHas(bin: string, cmd: string, otherwise = `echo "[${bin} no disponible]"`): string {
+  return `if command -v ${bin} >/dev/null 2>&1; then ${cmd}; else ${otherwise}; fi`;
+}
+
+/** Corre el script solo si probe funciona; si no, informa una vez la causa en lugar de repetirla por sección. */
+export function ifAccess(what: string, probe: string, script: string): string {
+  return `if E=$(${probe} 2>&1 >/dev/null); then\n${script}\nelse echo "SIN ACCESO A ${what} con este usuario SSH. No se pudo revisar nada; no implica que esté vacío o caído."; printf '%s\\n' "$E" | tail -2; fi`;
+}
+
+/** Extrae las líneas entre ==NAME== y la próxima marca. */
+export function section(output: string, name: string): string[] {
+  const lines = output.split("\n");
+  const start = lines.indexOf(`==${name}==`);
+  if (start === -1) return [];
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((l) => /^==[A-Z0-9_]+==$/.test(l));
+  return (end === -1 ? rest : rest.slice(0, end)).filter((l) => l.trim());
+}
+
+export { InputError };

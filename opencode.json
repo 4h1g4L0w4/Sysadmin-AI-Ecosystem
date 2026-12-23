@@ -1,33 +1,90 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "skills": {
-    "paths": ["./.opencode/skills"]
-  },
-  "permission": {
-    "read": {
-      "*": "allow",
-      "*.env": "deny",
-      "*.env.*": "deny",
-      "*.env.example": "allow",
-      "ssh-keys/**": "deny",
-      "**/ssh-keys/**": "deny"
+  "permissions": [
+    {
+      "action": "read",
+      "resource": "*",
+      "effect": "allow"
     },
-    "edit": {
-      "*": "ask",
-      "memoria/**": "allow",
-      "**/memoria/**": "allow",
-      "opencode.json": "ask",
-      ".opencode/**": "ask"
+    {
+      "action": "read",
+      "resource": "*.env",
+      "effect": "deny"
     },
-    "bash": {
-      "*": "ask",
-      "ssh *": "allow",
-      "git status*": "allow",
-      "git log*": "allow",
-      "git diff*": "allow",
-      "git pull*": "ask",
-      "rm *": "deny",
-      "sudo *": "deny"
+    {
+      "action": "read",
+      "resource": "*.env.*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "*.env.example",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "ssh-keys/*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "*/ssh-keys/*",
+      "effect": "deny"
+    },
+    {
+      "action": "edit",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "action": "edit",
+      "resource": "memoria/reports/*",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "git status*",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git log*",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git diff*",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "rm *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "sudo *",
+      "effect": "deny"
+    },
+    {
+      "action": "security-audit",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "action": "opencode-sync",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "action": "memory",
+      "resource": "*",
+      "effect": "ask"
     }
-  }
+  ]
 }

@@ -2,7 +2,7 @@
 .SYNOPSIS
   Sysadmin AI Ecosystem - Windows Installer
 .DESCRIPTION
-  Verifica prerequisitos, clona el repo, instala dependencias TOON,
+  Verifica prerequisitos, clona el repo, verifica OpenCode,
   configura SSH keys y .env, y verifica la instalación.
 .NOTES
   Ejecutar con: powershell -ExecutionPolicy RemoteSigned -File install.ps1
@@ -32,46 +32,13 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
   Write-Err "Git no está instalado. Descargalo desde https://git-scm.com"
 }
 
-# Node.js
-if (Get-Command node -ErrorAction SilentlyContinue) {
-  $nodeVer = node -v
-  Write-Ok "Node.js $nodeVer"
-} else {
-  Write-Err "Node.js no está instalado. Descargalo desde https://nodejs.org"
-}
-
-# npm
-if (Get-Command npm -ErrorAction SilentlyContinue) {
-  $npmVer = npm -v
-  Write-Ok "npm $npmVer"
-} else {
-  Write-Err "npm no está instalado."
-}
-
 # OpenCode CLI
-$opencodeFound = $false
 if (Get-Command opencode -ErrorAction SilentlyContinue) {
-  Write-Ok "OpenCode CLI encontrado"
-  $opencodeFound = $true
-} elseif (Get-Command "npx" -ErrorAction SilentlyContinue) {
-  Write-Warn "OpenCode CLI no está instalado como comando global."
-  $ans = Read-Host "  ¿Querés instalarlo ahora? [S/n]"
-  if ($ans -ne "n" -and $ans -ne "N") {
-    $oldPath = $env:Path
-    npm install -g @opencode-ai/cli
-    # Refresh PATH in current session
-    $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
-    if (Get-Command opencode -ErrorAction SilentlyContinue) {
-      Write-Ok "OpenCode instalado"
-      $opencodeFound = $true
-    } else {
-      Write-Warn "OpenCode instalado. Reiniciá la terminal o agregá npm global a tu PATH manualmente."
-    }
-  } else {
-    Write-Warn "Omitiendo. Ejecutá 'npm install -g @opencode-ai/cli' más tarde."
-  }
+  $ocVer = "$(opencode --version)"
+  if ($ocVer -match '(^|[^\d.])[01]\.') { Write-Warn "OpenCode $($ocVer): hace falta la versión 2, con la 1 las tools no cargan." }
+  else { Write-Ok "OpenCode $ocVer" }
 } else {
-  Write-Warn "npm global no está en PATH. Instalá Node.js primero."
+  Write-Warn "OpenCode CLI no está instalado. Instalá la versión 2: https://opencode.ai/docs/"
 }
 
 # OpenSSH Client
@@ -109,19 +76,12 @@ if (Test-Path ".git") {
   Write-Ok "Clonado: $dirName"
 }
 
-# ─── 3. Install dependencies ─────────────────────────────────────────
-Write-Info "[3/6] Instalando dependencias TOON..."
+# ─── 3. Plugin ───────────────────────────────────────────────────────
+Write-Info "[3/6] Verificando plugin..."
 
-$modulesPath = Join-Path ".opencode" "node_modules"
-if (Test-Path $modulesPath) {
-  Write-Ok "node_modules ya existe en .opencode/"
-} else {
-  Push-Location ".opencode"
-  npm install
-  if ($LASTEXITCODE -ne 0) { Write-Err "Falló npm install en .opencode/" }
-  Pop-Location
-  Write-Ok "Dependencias instaladas en .opencode/"
-}
+# Las tools son un plugin de OpenCode 2 y no tienen dependencias que instalar.
+if (Test-Path ".opencode/plugins/sysadmin.ts") { Write-Ok "Plugin presente" }
+else { Write-Err "Falta .opencode/plugins/sysadmin.ts: ¿estás en la raíz del repositorio?" }
 
 # ─── 4. SSH keys ─────────────────────────────────────────────────────
 Write-Info "[4/6] Configurando claves SSH..."
@@ -197,16 +157,7 @@ if (Test-Path ".env") {
 }
 
 # ─── 6. Verify ───────────────────────────────────────────────────────
-Write-Info "[6/6] Verificando instalación..."
-
-if ($opencodeFound) {
-  try {
-    $result = opencode --eval "self-check" 2>&1
-    Write-Host $result
-  } catch {
-    Write-Warn "No se pudo ejecutar self-check. Verificá manualmente con 'opencode --eval self-check'"
-  }
-}
+Write-Info "[6/6] Para revisar la instalación, abrí opencode y pedí: self-check"
 
 Write-Host ""
 Write-Ok "Instalación completada."

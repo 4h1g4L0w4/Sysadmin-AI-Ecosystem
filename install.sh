@@ -27,24 +27,14 @@ info "[1/6] Verificando prerequisitos..."
 command -v git  >/dev/null 2>&1 || err "Git no está instalado. Instalalo desde https://git-scm.com"
 ok "Git encontrado"
 
-command -v node >/dev/null 2>&1 || err "Node.js no está instalado. Instalalo desde https://nodejs.org"
-ok "Node.js $(node -v)"
-
-command -v npm  >/dev/null 2>&1 || err "npm no está instalado."
-ok "npm $(npm -v)"
+command -v ssh  >/dev/null 2>&1 || err "El cliente SSH no está instalado (paquete openssh-client u openssh-clients)."
+ok "SSH encontrado"
 
 if command -v opencode >/dev/null 2>&1; then
   ok "OpenCode CLI $(opencode --version 2>/dev/null || echo 'encontrado')"
 else
   warn "OpenCode CLI no está instalado."
-  info "  Instalalo con: npm install -g @opencode-ai/cli"
-  read -rp "  ¿Querés que lo instale ahora? [S/n]: " ans
-  if [[ ! "$ans" =~ ^[Nn] ]]; then
-    npm install -g @opencode-ai/cli || err "Falló la instalación de OpenCode"
-    ok "OpenCode instalado"
-  else
-    warn "Omitiendo OpenCode. Ejecutá 'npm install -g @opencode-ai/cli' más tarde."
-  fi
+  info "  Instalá la versión 2: https://opencode.ai/docs/"
 fi
 
 # ─── 2. Clone repository ────────────────────────────────────────────
@@ -53,10 +43,10 @@ info "[2/6] Repositorio..."
 if [ -d .git ]; then
   ok "Ya estás dentro del repositorio: $(basename "$(pwd)")"
 else
-  read -rp "  URL del repositorio a clonar (Enter para default): " repo_url
+  read -rp "  URL del repositorio a clonar (vacío cancela): " repo_url
   repo_url="${repo_url:-}"
   if [ -z "$repo_url" ]; then
-    err "No se especificó URL. Proporcionala como argumento o编辑 .env"
+    err "No se especificó URL. Volvé a ejecutar el instalador e indicala."
   fi
   git clone "$repo_url" || err "Falló el clone"
   dir_name=$(basename "$repo_url" .git)
@@ -64,14 +54,15 @@ else
   ok "Clonado: $dir_name"
 fi
 
-# ─── 3. Install dependencies ─────────────────────────────────────────
-info "[3/6] Instalando dependencias TOON..."
+# ─── 3. OpenCode version ─────────────────────────────────────────────
+info "[3/6] Verificando versión de OpenCode..."
 
-if [ -d .opencode/node_modules ]; then
-  ok "node_modules ya existe en .opencode/"
-else
-  (cd .opencode && npm install) || err "Falló npm install en .opencode/"
-  ok "Dependencias instaladas en .opencode/"
+# Las tools son un plugin de OpenCode 2 y no tienen dependencias que instalar.
+if command -v opencode >/dev/null 2>&1; then
+  case "$(opencode --version 2>/dev/null)" in
+    *[!0-9.]1.*|1.*|v1.*|0.*) warn "Hace falta OpenCode 2: con la versión 1 las tools no cargan." ;;
+    *) ok "Versión compatible" ;;
+  esac
 fi
 
 # ─── 4. SSH keys ─────────────────────────────────────────────────────
@@ -143,10 +134,12 @@ else
 fi
 
 # ─── 6. Verify ───────────────────────────────────────────────────────
-info "[6/6] Verificando instalación..."
+info "[6/6] Verificando archivos..."
 
-if command -v opencode >/dev/null 2>&1; then
-  opencode --eval "self-check" 2>/dev/null || true
+if [ -f .opencode/plugins/sysadmin.ts ] && [ -f .opencode/lib/tools/index.ts ]; then
+  ok "Plugin presente. Para revisar todo, abrí opencode y pedí: self-check"
+else
+  err "Falta el plugin en .opencode/plugins/: ¿estás en la raíz del repositorio?"
 fi
 
 echo ""

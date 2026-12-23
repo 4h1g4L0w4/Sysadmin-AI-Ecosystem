@@ -1,24 +1,21 @@
 import fs from "fs";
 import path from "path";
+import { projectRoot } from "./_root";
 
-export function loadEnv(baseDir?: string): Record<string, string> {
+export function parseEnv(raw: string): Record<string, string> {
   const env: Record<string, string> = {};
-  const candidates = [
-    baseDir,
-    process.env.OPENCODE_DIRECTORY,
-    process.cwd(),
-  ].filter(Boolean) as string[];
-  for (const dir of candidates) {
-    const p = path.join(dir, ".env");
-    if (!fs.existsSync(p)) continue;
-    for (const line of fs.readFileSync(p, "utf-8").split("\n")) {
-      const t = line.trim();
-      if (!t || t.startsWith("#")) continue;
-      const i = t.indexOf("=");
-      if (i === -1) continue;
-      env[t.slice(0, i).trim()] = t.slice(i + 1).trim();
-    }
-    break;
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) continue;
+    const i = t.indexOf("=");
+    if (i === -1) continue;
+    const value = t.slice(i + 1).trim();
+    env[t.slice(0, i).trim()] = value.replace(/^(["'])(.*)\1$/, "$2");
   }
   return env;
+}
+
+export function loadEnv(): Record<string, string> {
+  const p = path.join(projectRoot(), ".env");
+  return fs.existsSync(p) ? parseEnv(fs.readFileSync(p, "utf-8")) : {};
 }

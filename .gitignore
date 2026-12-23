@@ -62,3 +62,19 @@ Thumbs.db
 .env
 .env.local
 .ssh_known_hosts
+
+# ─── Backups y reportes locales ───
+.backup/
+memoria/reports/
+
+# ─── Terraform (el state contiene secretos en claro) ───
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan*
+
+# ─── Secrets de Kubernetes (base64 no es cifrado) ───
+**/manifests/secrets/
+
+# ─── Python ───
+__pycache__/
