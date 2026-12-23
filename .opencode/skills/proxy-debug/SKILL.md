@@ -1,66 +1,39 @@
 ---
 name: proxy-debug
-description: Diagnóstico de reverse proxies (nginx, apache, caddy, traefik, haproxy). Corré proxy-debug cuando haya errores 502/504, config inválida, proxies caídos o problemas de red.
+description: Cómo encontrar la causa de errores 502, 503, 504 o sitios caídos detrás de nginx, Apache, Caddy, Traefik o HAProxy. Cargala cuando un sitio no responde, un proxy no levanta o hay que interpretar sus logs.
 ---
 
-# Proxy Debug
+# Reverse proxies
 
-> **IMPORTANTE**: todas las rutas con `./` son relativas a la raíz del proyecto.
+Tool: `proxy-debug`. Modos: `auto` (default), `config`, `logs`, `full`. Con `proxy=nginx` va directo a uno.
 
-## Cuándo ejecutar
+## Método
 
-Usá `proxy-debug` automáticamente cuando el usuario:
-- Reporte errores 502, 504, Bad Gateway, Gateway Timeout
-- Diga "nginx no funciona", "no responde el proxy", "apache no levanta"
-- Mencione configuración de proxy (sites-enabled, vhosts, upstreams)
-- Pida revisar logs de nginx/apache/caddy
-- Reporte que el servidor web no responde en puerto 80/443
-- Mencione algún reverse proxy por nombre
+1. ¿El proxy está activo y la config es válida?
+2. ¿Qué upstream usa el sitio afectado?
+3. ¿Ese upstream responde desde el servidor del proxy? `network-debug` con `target` y `targetPort`.
+4. Si el upstream es un contenedor, `docker-debug`; si es un pod, `k8s-debug`.
 
-## Modos de operación
+Un 502 casi nunca es culpa del proxy: seguí hasta el backend antes de concluir.
 
-### `mode: "auto"` (default)
-Resumen compacto:
-- Proxy detectado + versión
-- Syntax check (VALID/FAILED)
-- Server names y puertos clave
-- Últimas 10 líneas de error log (si hay errores)
-- Resumen 4xx/5xx del access log
+## Errores comunes
 
-### `mode: "config"`
-Solo extrae las líneas relevantes de configuración (listen, server_name, proxy_pass, VirtualHost, etc.)
-
-### `mode: "logs"`
-Solo error log + resumen del access log.
-
-### `mode: "full"`
-Todo sin resumir.
-
-### `proxy: "nginx"` (o "apache"/"caddy"/"traefik"/"haproxy")
-Saltea la detección automática y apunta al proxy específico.
-
-## Interpretación de errores comunes
-
-| Error en log | Causa probable |
+| Log | Causa probable |
 |---|---|
-| `connect() failed (111: Connection Refused)` | Backend caído |
-| `no live upstreams` | Todos los upstreams fallaron |
-| `SSL: error:14094416` | Certificado inválido/expirado |
-| `client intended to send too large body` | `client_max_body_size` bajo |
-| `open() "/path" failed (13: Permission denied)` | Permisos en archivos estáticos |
-| `Request exceeded the limit of 10 internal redirects` | Rewrite loop |
-| `proxy read timed out` | Backend lento, aumentar `proxy_read_timeout` |
+| `connect() failed (111: Connection refused)` | El backend no escucha en ese puerto |
+| `no live upstreams` | Todos los backends están marcados como caídos |
+| `upstream timed out (110)` | Backend lento: buscá por qué antes de subir el timeout |
+| `upstream sent too big header` | `proxy_buffer_size` chico, típico con cookies grandes |
+| `client intended to send too large body` | `client_max_body_size` |
+| `(13: Permission denied)` al conectar | SELinux (`httpd_can_network_connect`) o permisos del socket |
+| `SSL_do_handshake() failed` | TLS con el upstream: SNI, versión o certificado |
 
-## Lo que guardar en memoria
+## Al leer la salida
 
-Seguí el flujo canónico de `host-memory` (`memory-write` → TOON). **No escribas en `./memoria/hosts/<host>.md`** — ese archivo es legacy, solo fallback de lectura.
+- **Config "no verificable"**: el usuario SSH no puede leer algún archivo. No quiere decir que esté mal.
+- **Proxy en contenedor**: la tool lo lista, pero no lee su config. Seguí con `docker-debug container=<nombre>`.
+- El resumen 4xx/5xx solo cuenta las últimas líneas del log en formato common o combined.
 
-Observaciones sugeridas (`key` / `value`):
-- `proxy.type`, `proxy.version`, `proxy.config_valid`, `proxy.last_errors`
+## Qué guardar
 
-## Notas técnicas
-
-- Detección por binario + systemd is-active
-- `nginx -t` / `apache2ctl -t` validan sintaxis sin modificar
-- No requiere root para la mayoría de las operaciones
-- Si el proxy corre en Docker, usar `docker-debug` + `proxy-debug`
+`service.<proxy>`, `proxy.version`, `proxy.config_valid` y `risk.<id>` si quedó un problema abierto.

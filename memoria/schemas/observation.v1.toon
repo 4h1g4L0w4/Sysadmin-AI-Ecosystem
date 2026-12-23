@@ -4,9 +4,9 @@ name: sysadmin.observation.v1
 version: 1
 description: a single observation event from a diagnostic tool
 
-required_fields[7]: id,entity,key,value,source,observed_at,confidence,ttl_days
+required_fields[8]: id,entity,key,value,source,observed_at,confidence,ttl_days
 
-fields[9]{name,type,description}:
+fields[12]{name,type,description}:
   id,string,"unique observation id (e.g. uuid or hash)"
   entity,string,"observed entity (host:IP, service:name, cluster:name)"
   key,string,"attribute key (e.g. os.name, disk.usage.percent)"
@@ -16,3 +16,6 @@ fields[9]{name,type,description}:
   confidence,number,"0-1 confidence in the value"
   ttl_days,number,"days before this fact is considered stale"
   evidence,string?,"optional supporting output snippet"
+  severity,string?,"only for risk.*: critical / warning / info"
+  status,string?,"only for risk.*: open / mitigated / resolved"
+  port,string?,"only for service.*: listening port"

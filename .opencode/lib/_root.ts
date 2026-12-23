@@ -1,27 +1,18 @@
 import { existsSync } from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 
-export function findRepoRoot(): string {
-  const candidates = [
-    process.env.OPENCODE_DIRECTORY,
-    process.cwd(),
-  ].filter(Boolean) as string[];
-
-  for (const dir of candidates) {
-    if (existsSync(path.join(dir, "AGENTS.md"))) return dir;
-    let d = dir;
-    for (let i = 0; i < 10; i++) {
-      if (existsSync(path.join(d, "AGENTS.md"))) return d;
-      const p = path.dirname(d);
-      if (p === d) break;
-      d = p;
-    }
-  }
+/**
+ * Raíz del repo. Sale de la ubicación de este archivo (.opencode/lib/_root.ts) y no de
+ * process.cwd(): el servidor de OpenCode V2 corre en segundo plano con otro directorio.
+ */
+function findRepoRoot(): string {
+  if (process.env.SYSADMIN_AI_ROOT) return process.env.SYSADMIN_AI_ROOT;
+  const fromFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  if (existsSync(path.join(fromFile, "AGENTS.md"))) return fromFile;
   return process.cwd();
 }
 
-const ROOT = findRepoRoot();
-
 export function projectRoot(): string {
-  return ROOT;
+  return findRepoRoot();
 }

@@ -1,1 +1,14 @@
-{"name":"opencode-tools","private":true,"type":"module","scripts":{"test":"vitest run","test:watch":"vitest"},"dependencies":{"@opencode-ai/plugin":"1.18.4","@toon-format/toon":"^2.3.0"},"devDependencies":{"vitest":"^4.1.10"}}
+{
+  "name": "sysadmin-ai-tools",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}
